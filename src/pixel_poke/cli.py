@@ -272,7 +272,7 @@ class Runner:
             if self._cursor_failures >= MAX_CURSOR_FAILURES:
                 raise _FatalError(f"cursor read failed {self._cursor_failures}x in a row") from exc
             # Position unknown: never keep an armed baseline across the gap.
-            if self.watcher.state in (State.WATCHING, State.CONFIRMING) and self.watcher.anchor is not None:
+            if self.watcher.state in (State.SETTLING, State.WATCHING, State.CONFIRMING) and self.watcher.anchor is not None:
                 self._handle_all(self.watcher.reset(now_ms, self.watcher.anchor, "cursor-error"))
             return None
         self._cursor_failures = 0

@@ -120,7 +120,8 @@ def test_sigint_after_dry_run_click_prints_summary_and_exits_130(tmp_path: Path)
 
 def test_sigint_suppresses_pending_click(tmp_path: Path):
     """SPEC acceptance: Ctrl+C suppresses any pending click immediately."""
-    child = Child(tmp_path, [], persistence_ms=30_000)
+    # Long enough to be pending when SIGINT lands; settling (250 + 2000 ms) ends before the change.
+    child = Child(tmp_path, [], change_at_ms=3_000, persistence_ms=2_000)
     try:
         child.wait_for("TRIGGER")
         child.send(signal.SIGINT)

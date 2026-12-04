@@ -29,15 +29,18 @@ def test_first_tick_moving_then_arming(driver: Driver):
     assert [(e.kind, e.state) for e in events] == [(EventKind.STATE, State.ARMING)]
 
 
-def test_arms_only_after_idle_delay(driver: Driver):
+def test_arms_only_after_idle_delay_then_a_settled_baseline(driver: Driver):
+    settling = driver.run_until(lambda e: e.kind is EventKind.STATE and e.state is State.SETTLING)
+    assert 1500 <= settling.now_ms < 1500 + driver.poll_ms  # idle timer started at t=0
+    assert settling.reason == "armed" and settling.watch_point == REST
+    assert driver.samples == [(settling.now_ms, REST)]  # the candidate baseline
     armed = driver.arm()
-    assert armed.now_ms >= 1500  # idle timer started at t=0
-    assert armed.now_ms < 1500 + driver.poll_ms
-    assert armed.baseline == DARK
-    assert armed.watch_point == REST
+    # The candidate must hold for persistence_ms before it becomes the baseline.
+    assert armed.now_ms - settling.now_ms == pytest.approx(450.0)
+    assert armed.baseline == DARK and armed.watch_point == REST and armed.reason == "settled"
     assert driver.watcher.state is State.WATCHING
-    # Exactly one sample so far: the baseline capture at the rest point.
-    assert driver.samples == [(armed.now_ms, REST)]
+    assert [t for t, _ in driver.samples] == [settling.now_ms + i * driver.poll_ms for i in range(4)]
+    assert all(point == REST for _, point in driver.samples)
 
 
 def test_moving_cursor_resets_timers_and_never_samples(driver: Driver):
@@ -61,7 +64,7 @@ def test_moving_cursor_over_changing_ui_never_clicks(driver: Driver):
 
 def test_jitter_within_tolerance_still_arms(driver: Driver):
     offsets = [(0, 0), (2, 0), (0, -2), (-2, 1), (1, 2)]
-    for i in range(12):
+    for i in range(14):  # 1500 ms idle + 450 ms settle
         dx, dy = offsets[i % len(offsets)]
         driver.pos = (REST[0] + dx, REST[1] + dy)
         driver.tick()
@@ -150,11 +153,13 @@ def test_persistent_change_fires_exactly_once_then_cooldown_then_rebaseline(driv
     assert len(of_kind(driver.events, EventKind.CLICK)) == 1
     assert driver.watcher.state is State.COOLDOWN
 
-    # At expiry: a fresh baseline of the post-click UI instead of re-triggering on it.
+    # At expiry: a fresh (settled) baseline of the post-click UI instead of re-triggering on it.
+    settling = driver.run_until(lambda e: e.kind is EventKind.STATE and e.state is State.SETTLING)
+    assert settling.reason == "rebaseline"
+    assert settling.now_ms - click.now_ms == pytest.approx(2000.0, abs=driver.poll_ms)
     rebaseline = driver.run_until(lambda e: e.kind is EventKind.STATE and e.state is State.WATCHING)
-    assert rebaseline.now_ms - click.now_ms == pytest.approx(2000.0, abs=driver.poll_ms)
+    assert rebaseline.now_ms - settling.now_ms == pytest.approx(450.0)
     assert rebaseline.baseline == BRIGHT
-    assert rebaseline.reason == "rebaseline"
     driver.run_for(10_000)
     assert len(of_kind(driver.events, EventKind.CLICK)) == 1
 
@@ -364,3 +369,113 @@ def test_target_mode_measures_movement_from_target():
     d.pos = (796, 600)  # 4 px from target: moved
     d.tick()
     assert d.watcher.state is State.MOVING
+
+
+# ---------------------------------------------------------------------- SETTLING: stable baselines
+TOAST = (17.0, 24.0, 39.0)  # a dark transient (e.g. a "Saved" toast) far from DARK and BRIGHT
+
+
+def test_settle_boundary_honors_timing_slack():
+    for elapsed, settled in ((450.0 - TIMING_SLACK_MS, True), (450.0 - TIMING_SLACK_MS - 0.1, False)):
+        w = Watcher(make_settings())
+        w.step(0.0, REST, lambda p: DARK)
+        w.step(1500.0, REST, lambda p: DARK)
+        assert w.state is State.SETTLING
+        w.step(1500.0 + elapsed, REST, lambda p: DARK)
+        assert (w.state is State.WATCHING) is settled, elapsed
+
+
+def test_transient_during_arming_is_never_baked_into_the_baseline(driver: Driver):
+    # The toast covers the idle expiry at 1500 ms, then vanishes at 1700 ms.
+    driver.rgb = lambda p: TOAST if 1450 <= driver.now < 1700 else DARK
+    armed = driver.arm()
+    assert armed.baseline == DARK
+    assert armed.now_ms - 1800 == pytest.approx(450.0)  # the window restarted when the toast left
+    restart = [e for e in of_kind(driver.events, EventKind.SAMPLE) if e.now_ms == 1800]
+    assert restart and restart[0].elapsed_ms == 0.0 and restart[0].delta > 25.0
+    driver.run_for(10_000)
+    assert of_kind(driver.events, EventKind.TRIGGER) == []
+    assert of_kind(driver.events, EventKind.CLICK) == []
+
+
+def test_transient_at_rebaseline_does_not_cause_an_errant_click(driver: Driver):
+    """Regression for the practice-target failure: a toast on screen at cooldown expiry
+    became the baseline, so its disappearance looked like a change and clicked the background."""
+    driver.arm()
+    driver.rgb = BRIGHT  # the prompt appears
+    click = driver.run_until(lambda e: e.kind is EventKind.CLICK)
+    c = click.now_ms
+    # The click dismisses the prompt; a toast passes exactly as the cooldown expires.
+    driver.rgb = lambda p: TOAST if c + 1900 <= driver.now < c + 2250 else DARK
+    rebaseline = driver.run_until(lambda e: e.kind is EventKind.STATE and e.state is State.WATCHING)
+    assert rebaseline.baseline == DARK
+    driver.run_for(10_000)
+    assert len(of_kind(driver.events, EventKind.CLICK)) == 1
+    assert of_kind(driver.events, EventKind.TRIGGER)[-1].now_ms < c  # nothing triggered after the click
+
+
+def test_steady_change_during_settling_becomes_the_baseline(driver: Driver):
+    # Documented limitation: something that appears while settling and then stays is the
+    # new normal, not a trigger (SPEC.md §3.3).
+    driver.rgb = lambda p: BRIGHT if driver.now >= 1600 else DARK
+    armed = driver.arm()
+    assert armed.baseline == BRIGHT
+    driver.run_for(5_000)
+    assert of_kind(driver.events, EventKind.CLICK) == []
+
+
+def test_continuously_changing_patch_never_settles(driver: Driver):
+    ticks = iter(range(10**6))
+    driver.rgb = lambda p: BRIGHT if next(ticks) % 2 else DARK  # e.g. a spinner under the cursor
+    driver.run_for(10_000)
+    assert driver.watcher.state is State.SETTLING
+    assert driver.watcher.baseline is None
+    assert of_kind(driver.events, EventKind.TRIGGER) == []
+    assert of_kind(driver.events, EventKind.CLICK) == []
+
+
+def test_movement_during_settling_restarts_from_scratch(driver: Driver):
+    driver.run_until(lambda e: e.kind is EventKind.STATE and e.state is State.SETTLING)
+    driver.tick()
+    driver.pos = (REST[0] + 10, REST[1])
+    moved = driver.tick()
+    assert [(e.state, e.reason) for e in moved] == [(State.MOVING, "moved")]
+    assert driver.watcher.watch_point is None and driver.watcher.baseline is None
+    moved_at = moved[0].now_ms
+    settling = driver.run_until(lambda e: e.kind is EventKind.STATE and e.state is State.SETTLING)
+    assert settling.now_ms - moved_at >= 1500 - TIMING_SLACK_MS  # a full fresh idle period
+    armed = driver.arm()
+    assert armed.watch_point == (REST[0] + 10, REST[1])
+
+
+def test_pause_during_settling_needs_fresh_idle_and_settle(driver: Driver):
+    driver.run_until(lambda e: e.kind is EventKind.STATE and e.state is State.SETTLING)
+    driver.watcher.pause(driver.now, REST)
+    driver.run_for(1_000)
+    resumed_at = driver.now
+    driver.watcher.resume(resumed_at, REST)
+    armed = driver.arm()
+    assert armed.now_ms - resumed_at >= 1500 + 450 - TIMING_SLACK_MS
+
+
+def test_sample_failure_during_settling_keeps_state_and_reset_rearms(driver: Driver):
+    driver.run_until(lambda e: e.kind is EventKind.STATE and e.state is State.SETTLING)
+
+    def broken(_point):
+        raise OSError("capture failed")
+
+    with pytest.raises(OSError):
+        driver.watcher.step(driver.now, REST, broken)
+    assert driver.watcher.state is State.SETTLING  # nothing half-applied
+    events = driver.watcher.reset(driver.now, REST, "sample-error")
+    assert [(e.state, e.reason) for e in events] == [(State.ARMING, "sample-error")]
+    assert driver.watcher.watch_point is None
+
+
+def test_target_mode_settles_on_the_target_point():
+    target = (800, 600)
+    d = Driver(Watcher(make_settings(target=target)), pos=(802, 599))
+    settling = d.run_until(lambda e: e.kind is EventKind.STATE and e.state is State.SETTLING)
+    assert settling.watch_point == target
+    d.arm()
+    assert {point for _, point in d.samples} == {target}

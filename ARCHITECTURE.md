@@ -31,8 +31,9 @@ The application is structured as a single-process local daemon and CLI utility s
 
 #### 1.3 Watcher State Machine
 
-- Encapsulates the complete detection and decision lifecycle: `MOVING`, `ARMING`, `WATCHING`, `CONFIRMING`, `COOLDOWN`, and `PAUSED`.
-- Consumes discrete time deltas and telemetry payloads (`current_time`, `cursor_pos`, `sampled_rgb`). Sampling is injected as a callable, so the screen is read only in states that need it (`ARMING` → `WATCHING` transition, `WATCHING`, `CONFIRMING`).
+- Encapsulates the complete detection and decision lifecycle: `MOVING`, `ARMING`, `SETTLING`, `WATCHING`, `CONFIRMING`, `COOLDOWN`, and `PAUSED`.
+- Consumes discrete time deltas and telemetry payloads (`current_time`, `cursor_pos`, `sampled_rgb`). Sampling is injected as a callable, so the screen is read only in states that need it (`SETTLING`, `WATCHING`, `CONFIRMING`).
+- **Stable baselines:** a baseline is never a single sample. `SETTLING` accepts it only after the patch holds within `color_threshold` of a candidate for `persistence_ms`, the same rule that rejects flicker as a trigger, so a transient on screen at arming or re-baselining time is never baked in.
 - Contains no network, file, or platform system calls, enabling pure automated unit test coverage.
 
 #### 1.4 CLI Entrypoint
@@ -67,7 +68,7 @@ The runtime loop evaluates input signals on a controlled schedule. The state mac
 
 - **Telemetry Ingestion:** At each tick of the event loop, the CLI queries the platform adapter for cursor position `(x, y)`.
 - **Movement Delta Check:** If cursor coordinates move beyond `move_tolerance_px` of the rest point, state resets immediately to `MOVING`.
-- **Region Sampling:** If coordinates remain stationary across the configured `idle_delay_ms`, the screen region around `(x, y)` is read.
+- **Region Sampling:** If coordinates remain stationary across the configured `idle_delay_ms`, the screen region around `(x, y)` is read every poll, and the baseline is accepted once it has held steady for `persistence_ms`.
 - **Decision Evaluation:** The state machine processes the pixel buffer. If color variations exceed defined tolerances across `persistence_ms`, a `Click` action is issued.
 - **Side-Effect Dispatch:** The CLI receives the decision, delegates the primary click to the platform adapter (unless operating under dry-run mode or paused), logs the event, and enters `COOLDOWN`.
 

@@ -266,8 +266,9 @@ def test_summary_before_arming_shows_na_region():
 
 
 def test_shutdown_suppresses_pending_confirmation():
-    h = Harness(persistence_ms=5_000, timeline=CHANGE)
-    h.run(until_ms=CHANGE_AT + 1_000)
+    # persistence_ms also sets the settle time: armed at ~1500 + 5000 ms, change at 8000 ms.
+    h = Harness(persistence_ms=5_000, timeline=[(8_000.0, None, BRIGHT)])
+    h.run(until_ms=9_000)
     assert h.adapter.clicks == []
     assert "reason=shutdown" in h.output
     assert "Suppressed:       1" in h.output
@@ -448,3 +449,45 @@ def test_main_installs_platform_pause_handler(tmp_path: Path):
     tags = [line.split(" | ")[1].strip() for line in out.getvalue().splitlines() if " | " in line]
     assert tags[:4] == ["READY", "PAUSED", "RESUMED", "WATCHING"]
     assert f"pause_signal={PAUSE_SIGNAL_NAME}" in out.getvalue()
+
+
+def test_cursor_read_failure_during_settling_drops_the_candidate():
+    class Flaky(MockAdapter):
+        fail_next = False
+
+        def cursor_pos(self):
+            if self.fail_next:
+                self.fail_next = False
+                raise OSError("display asleep")
+            return super().cursor_pos()
+
+    h = Harness(log_level="DEBUG")
+    h.adapter = Flaky(pos=(500, 400), rgb=DARK, clock=h.clock.elapsed_ms)
+    h.runner.adapter = h.adapter
+    seen = {}
+
+    def on_sleep(clock):
+        if h.runner.watcher.state is State.SETTLING and "failed" not in seen:
+            seen["failed"] = True
+            h.adapter.fail_next = True
+        elif "failed" in seen and not h.adapter.fail_next and "state" not in seen:
+            seen["state"] = h.runner.watcher.state  # right after the failed read was consumed
+        if clock.elapsed_ms() >= 6_000:
+            h.runner.request_stop(signal.SIGINT)
+
+    h.clock.on_sleep = on_sleep
+    h.runner.run()
+    assert seen["state"] is State.ARMING  # the candidate was abandoned, not carried across the gap
+    assert "reason=cursor-error" in h.output
+    assert "WATCHING" in h.tags()  # and it re-armed afterwards
+
+
+def test_settling_is_debug_only_and_info_output_is_unchanged():
+    info = Harness(timeline=CHANGE)
+    info.run(until_ms=CHANGE_AT + 1_000)
+    assert info.tags() == ["READY", "WATCHING", "TRIGGER", "CLICK"]
+    debug = Harness(timeline=CHANGE, log_level="DEBUG")
+    debug.run(until_ms=CHANGE_AT + 1_000)
+    settle_lines = [line for line in debug.lines if "| SETTLING |" in line]
+    assert settle_lines and "reason=armed" in settle_lines[0]
+    assert any("state=SETTLING" in line and "sample_delta=" in line for line in debug.lines)

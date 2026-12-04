@@ -17,7 +17,7 @@ Flags accept standard POSIX syntax, supporting long and short options along with
 | Flag | Argument | Description | Default |
 | :---- | :---- | :---- | :---- |
 | `--config`, `-c` | `<path>` | Path to target configuration file. Replaces the `config.local.json` layer. | Layers `config.example.json`, then `config.local.json` (both optional, working directory). |
-| `--paused`, `-p` | None | Initial state flag. Starts engine in `PAUSED` mode. | Starts active (`ARMING` → `WATCHING` once the cursor is idle). |
+| `--paused`, `-p` | None | Initial state flag. Starts engine in `PAUSED` mode. | Starts active (`ARMING` → `SETTLING` → `WATCHING` once the cursor is idle). |
 | `--dry-run`, `-n` | None | Evaluates triggers without dispatching OS mouse clicks. | `false` (real input events enabled). |
 | `--debug`, `-v` | None | Enables high-frequency per-poll telemetry and frame diffs. | `false` (state/click events only). |
 | `--help`, `-h` | None | Emits argument summary and runtime flag usage. | N/A |
@@ -60,7 +60,7 @@ Log lines must adhere to strict tabular column formatting:
 | Tag | Level | Emitted when |
 | :---- | :---- | :---- |
 | `READY   ` | INFO | Startup: pid, platform, mode, dry-run, patch size, config layers, pause signal, telemetry (`sentry` or `off`). |
-| `WATCHING` | INFO | Baseline captured (armed, or re-baselined after cooldown). |
+| `WATCHING` | INFO | Stable baseline accepted after holding steady for `persistence_ms` (armed, or re-baselined after cooldown). |
 | `TRIGGER ` | INFO | Delta crossed `color_threshold`; persistence timer starts (`CONFIRMING`). |
 | `CLICK   ` | INFO | Click dispatched; cooldown begins. |
 | `DRY-RUN ` | INFO | A click would have been dispatched (`--dry-run`). |
@@ -69,6 +69,7 @@ Log lines must adhere to strict tabular column formatting:
 | `RESUMED ` | INFO | Engine resumed via pause signal. |
 | `MOVING  ` | DEBUG | Cursor displacement exceeded `move_tolerance_px`. |
 | `ARMING  ` | DEBUG | Cursor came to rest and the idle timer started, or the cursor idles off the fixed target. |
+| `SETTLING` | DEBUG | Idle period (`reason=armed`) or cooldown (`reason=rebaseline`) over; the candidate baseline must hold steady for `persistence_ms`. |
 | `COOLDOWN` | DEBUG | Cooldown entered. |
 | `DEBUG   ` | DEBUG | Per-poll telemetry while sampling, and cursor position while paused. |
 | `WARN    ` | WARN | Recoverable problem (e.g. a failed screen sample, missing optional permission, or `sentry_disabled` reporting setup). |
@@ -90,7 +91,7 @@ Log lines must adhere to strict tabular column formatting:
 15:40:12.104 | WATCHING | pos=(1420, 880) base=(40, 42, 48)
 15:40:13.205 | TRIGGER  | pos=(1420, 880) delta=68.4 threshold=25.0
 15:40:13.655 | CLICK    | pos=(1420, 880) delta=68.4 persistence=450ms -> cooldown=2000ms
-15:40:15.655 | WATCHING | pos=(1420, 880) base=(41, 42, 47)
+15:40:16.205 | WATCHING | pos=(1420, 880) base=(41, 42, 47)
 ```
 
 #### Dry-Run Execution Mode
@@ -104,11 +105,18 @@ Log lines must adhere to strict tabular column formatting:
 Emits incremental evaluations per 150ms poll cycle without cluttering standard runs:
 
 ```text
+15:40:11.654 | SETTLING | pos=(1420, 880) reason=armed
+15:40:11.804 | DEBUG    | state=SETTLING pos=(1420, 880) sample_delta=1.2 threshold=25.0 elapsed_persistence=150ms
+15:40:11.954 | DEBUG    | state=SETTLING pos=(1420, 880) sample_delta=0.8 threshold=25.0 elapsed_persistence=300ms
+15:40:12.104 | DEBUG    | state=SETTLING pos=(1420, 880) sample_delta=1.0 threshold=25.0 elapsed_persistence=450ms
+15:40:12.104 | WATCHING | pos=(1420, 880) base=(40, 42, 48)
 15:40:12.254 | DEBUG    | state=WATCHING pos=(1420, 880) sample_delta=2.1 threshold=25.0 elapsed_persistence=0ms
 15:40:12.404 | DEBUG    | state=WATCHING pos=(1420, 880) sample_delta=69.0 threshold=25.0 elapsed_persistence=0ms
 15:40:12.404 | TRIGGER  | pos=(1420, 880) delta=69.0 threshold=25.0
 15:40:12.554 | DEBUG    | state=CONFIRMING pos=(1420, 880) sample_delta=68.8 threshold=25.0 elapsed_persistence=150ms
 ```
+
+In `SETTLING`, `sample_delta` is measured against the candidate baseline and `elapsed_persistence` is how long the candidate has held. A delta above the threshold restarts it at `0ms` with the new sample as the candidate.
 
 ### Telemetry Forwarding
 

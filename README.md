@@ -8,17 +8,27 @@ It is a private, single-user, foreground utility for **macOS and Windows**. Spec
 ## How it decides to click
 
 ```text
-MOVING ──rest──▶ ARMING ──idle_delay_ms──▶ WATCHING ──Δ > color_threshold──▶ CONFIRMING
-   ▲                                          ▲   │                              │
-   └────────── any movement > move_tolerance_px ──┴──────────────────────────────┤
-                                               │                              │ Δ held ≥ persistence_ms
-                     flicker (Δ drops back) ───┘                              ▼
-                                       fresh baseline ◀── cooldown_ms ── CLICK → COOLDOWN
+MOVING ──rest──▶ ARMING ──idle_delay_ms──▶ SETTLING ◀───────────────────────────────────────────┐
+                                              │                                                 │
+                                  steady for persistence_ms                                     │ cooldown_ms,
+                                              ▼                                                 │ still idle
+                                           WATCHING ◀─────────────────┐                         │
+                                              │                       │                         │
+                                     Δ > color_threshold              │ flicker:                │
+                                              ▼                       │ Δ drops back            │
+                                          CONFIRMING ─────────────────┘                         │
+                                              │                                                 │
+                                   Δ held ≥ persistence_ms                                      │
+                                              ▼                                                 │
+                                            CLICK ──▶ COOLDOWN ─────────────────────────────────┘
+
+Any movement > move_tolerance_px, in any state: back to MOVING (a pending click is cancelled).
 ```
 
 - **Stationary only:** moving the mouse more than `move_tolerance_px` cancels everything, including a pending click.
+- **Stable baseline:** the reference color is accepted only after it holds steady for `persistence_ms`, so a toast or hover effect that happens to be on screen when it arms never becomes the baseline (and its disappearance never triggers a click).
 - **Persistence:** the averaged 3×3 patch must differ from the baseline (RGB distance > `color_threshold`) for `persistence_ms`. Shorter flickers are ignored.
-- **Cooldown + re-baseline:** after a click it stays inert for `cooldown_ms`, then takes a fresh baseline of the post-click UI, so it never clicks the same change twice.
+- **Cooldown + re-baseline:** after a click it stays inert for `cooldown_ms`, then settles a fresh baseline of the post-click UI, so it never clicks the same change twice. A prompt that appears in that window (`cooldown_ms + persistence_ms`, 2.45 s by default) becomes part of the baseline and is not clicked.
 - **Pre-dispatch guard:** right before clicking, it re-checks the stop flag, any pause request, and the live cursor position.
 - **Never moves your pointer:** it clicks where the cursor already is.
 

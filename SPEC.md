@@ -15,7 +15,7 @@ Repeatedly clicking predictable confirmation controls (such as Allow prompts whe
 
 - Poll current cursor coordinates `(x, y)` on a fixed tick (`poll_interval_ms`).
 - Treat cursor movement greater than `move_tolerance_px` as active movement (`MOVING`), resetting idle timers and clearing any active baseline or persistence counter.
-- Once displacement stays within `move_tolerance_px` for at least `idle_delay_ms`, transition to baseline capture (`WATCHING`). The interval between coming to rest and baseline capture is `ARMING`.
+- Once displacement stays within `move_tolerance_px` for at least `idle_delay_ms`, settle a baseline (`SETTLING`, §3.2), then watch it (`WATCHING`). The interval between coming to rest and the end of `idle_delay_ms` is `ARMING`.
 - **Watch point — cursor-following (primary mode):** the watch point is the position where the cursor came to rest. No coordinates are configured; parking the cursor over a control is what arms it.
 - **Watch point — fixed target (optional override):** when *both* `target_x_px` and `target_y_px` are set, the watcher arms only while the stationary cursor rests within `move_tolerance_px` of that point, samples the patch centered on it, and measures further movement from it. Leaving both `null` (the default) keeps cursor-following mode.
 - The pointer is never moved programmatically in either mode; clicks land at the current (stationary) cursor position.
@@ -23,7 +23,7 @@ Repeatedly clicking predictable confirmation controls (such as Allow prompts whe
 ### 3.2 Pixel Sampling & Persistence Detection
 
 - Sample a square patch of radius `sample_radius_px` around the watch point `(x, y)` (default radius `1` → 3×3 pixels, averaged per RGB channel; radius `0` → 1×1 pixel).
-- Capture the baseline RGB tuple once `idle_delay_ms` completes.
+- **Stable baseline:** once `idle_delay_ms` completes, sample every poll and accept a baseline only after the patch has held within `color_threshold` of a candidate for `persistence_ms`. A larger change restarts the window with the new sample as the candidate. A transient shorter than `persistence_ms` (a toast, a hover effect) can therefore never become the baseline, so its disappearance can never look like a persistent change. Arming takes at least `idle_delay_ms + persistence_ms`.
 - Continue polling at `poll_interval_ms`. Compute RGB Euclidean distance `d` between baseline `(r0, g0, b0)` and current `(r1, g1, b1)`:
 
 ```math
@@ -38,7 +38,8 @@ d = \sqrt{(r_1 - r_0)^2 + (g_1 - g_0)^2 + (b_1 - b_0)^2}
 
 - After firing a click, enter `COOLDOWN` for `cooldown_ms`.
 - Do not fire additional clicks during `COOLDOWN`.
-- After `cooldown_ms` expires, capture a fresh baseline at the current stationary position (if still idle) rather than immediately re-triggering on the post-click UI state.
+- After `cooldown_ms` expires, settle a fresh baseline (§3.2) at the current stationary position (if still idle) rather than immediately re-triggering on the post-click UI state.
+- **Known limitation:** anything that appears during the cooldown or the settle window and then stays (e.g. a second prompt) becomes part of the baseline and is not clicked, and its later disappearance is itself a persistent change that does trigger a click. Successive prompts at the same spot should be more than `cooldown_ms + persistence_ms` apart.
 - An unexpired cooldown survives pause/resume: resuming inside the cooldown window re-enters `COOLDOWN`.
 
 ### 3.4 Lifecycle & Controls
@@ -52,10 +53,11 @@ d = \sqrt{(r_1 - r_0)^2 + (g_1 - g_0)^2 + (b_1 - b_0)^2}
 | State | Meaning | Exits |
 | :---- | :---- | :---- |
 | `MOVING` | Cursor displaced more than `move_tolerance_px` on the latest poll. No sampling. | → `ARMING` once a poll lands within tolerance. |
-| `ARMING` | Cursor at rest; idle timer running. No sampling. | → `WATCHING` after `idle_delay_ms` (and on target, if set); → `MOVING` on movement. |
-| `WATCHING` | Baseline captured; patch sampled every poll. | → `CONFIRMING` when `d > color_threshold`; → `MOVING` on movement. |
+| `ARMING` | Cursor at rest; idle timer running. No sampling. | → `SETTLING` after `idle_delay_ms` (and on target, if set); → `MOVING` on movement. |
+| `SETTLING` | Candidate baseline sampled every poll; must hold within `color_threshold` for `persistence_ms`. A larger change restarts the window. No clicks. | → `WATCHING` once steady for `persistence_ms`; → `MOVING` on movement. |
+| `WATCHING` | Stable baseline accepted; patch sampled every poll. | → `CONFIRMING` when `d > color_threshold`; → `MOVING` on movement. |
 | `CONFIRMING` | Change detected; persistence timer running. | → click + `COOLDOWN` after `persistence_ms`; → `WATCHING` on flicker; → `MOVING` on movement. |
-| `COOLDOWN` | Inert after a click. No sampling, no clicks. | → `WATCHING` (fresh baseline) if still idle at expiry; otherwise `ARMING` / `MOVING`. |
+| `COOLDOWN` | Inert after a click. No sampling, no clicks. | → `SETTLING` (fresh baseline) if still idle at expiry; otherwise `ARMING` / `MOVING`. |
 | `PAUSED` | Inert. Nothing is sampled or clicked. | → `ARMING` (or `COOLDOWN` if unexpired) on resume. |
 
 ### 3.6 Error & Log Reporting (Optional)
@@ -129,7 +131,7 @@ The canonical flag reference and output format live in `DESIGN-SYSTEM.md` §2–
 | Flag | Argument | Description | Default |
 | :---- | :---- | :---- | :---- |
 | `--config`, `-c` | `<path>` | Path to target configuration file. Replaces the `config.local.json` layer. | Layers `config.example.json`, then `config.local.json` (both optional, working directory). |
-| `--paused`, `-p` | None | Initial state flag. Starts engine in `PAUSED` mode. | Starts active (`ARMING` → `WATCHING` once the cursor is idle). |
+| `--paused`, `-p` | None | Initial state flag. Starts engine in `PAUSED` mode. | Starts active (`ARMING` → `SETTLING` → `WATCHING` once the cursor is idle). |
 | `--dry-run`, `-n` | None | Evaluates triggers without dispatching OS mouse clicks. | `false` (real input events enabled). |
 | `--debug`, `-v` | None | Enables high-frequency per-poll telemetry and frame diffs. | `false` (state/click events only). |
 | `--help`, `-h` | None | Emits argument summary and runtime flag usage. | N/A |
@@ -138,6 +140,7 @@ The canonical flag reference and output format live in `DESIGN-SYSTEM.md` §2–
 
 - **Moving cursor safety:** Moving the pointer across a changing UI region never triggers a click.
 - **Flicker rejection:** A color shift lasting less than `persistence_ms` does not trigger a click.
+- **Stable baseline:** A transient shorter than `persistence_ms` that is on screen when the watcher arms or re-baselines never becomes the baseline, so its disappearance never triggers a click.
 - **Persistent trigger:** A color shift greater than `color_threshold` lasting at least `persistence_ms` while the cursor is stationary fires exactly one click, then enters `cooldown_ms`.
 - **Clean termination:** `Ctrl+C` stops all loops and suppresses any pending click immediately.
 - **Dry run:** `--dry-run` never dispatches an OS click; it logs `DRY-RUN [WOULD CLICK]` and honors cooldown exactly like a live run.

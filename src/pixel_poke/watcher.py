@@ -8,6 +8,12 @@ No clocks, no I/O, no platform calls. Every input is injected:
                 only invoked in states that need pixels, so MOVING/ARMING/COOLDOWN/PAUSED
                 never touch the screen
 
+Stable baselines: a baseline is never a single sample. Once the cursor has idled (or a
+cooldown expires), the watcher enters SETTLING and accepts a baseline only after the patch
+has held within ``color_threshold`` of a candidate for ``persistence_ms``. A transient on
+screen at that moment (a toast, a hover effect) is therefore never baked into the baseline,
+which would otherwise turn its disappearance into a "persistent change" and an errant click.
+
 ``step()`` returns a list of ``Event`` objects describing what happened. The caller (CLI)
 decides what to log and performs the side effect for ``EventKind.CLICK``.
 
@@ -42,6 +48,7 @@ TIMING_SLACK_MS = 2.0
 class State(str, Enum):
     MOVING = "MOVING"
     ARMING = "ARMING"
+    SETTLING = "SETTLING"
     WATCHING = "WATCHING"
     CONFIRMING = "CONFIRMING"
     COOLDOWN = "COOLDOWN"
@@ -114,6 +121,8 @@ class Watcher:
         self._idle_since = 0.0  # monotonic ms when the cursor last moved beyond tolerance
         self._watch_point: Point | None = None  # where the patch is sampled
         self._baseline: RGB | None = None
+        self._candidate: RGB | None = None  # SETTLING: the baseline being proven stable
+        self._settle_since = 0.0
         self._confirm_since = 0.0
         self._cooldown_until: float | None = None
         self._off_target_reported = False
@@ -147,6 +156,8 @@ class Watcher:
             self._step_cooldown(now_ms, pos, moved, sample, events)
         elif state in (State.MOVING, State.ARMING):
             self._step_idle(now_ms, pos, moved, sample, events)
+        elif state is State.SETTLING:
+            self._step_settling(now_ms, pos, moved, sample, events)
         elif state is State.WATCHING:
             self._step_watching(now_ms, pos, moved, sample, events)
         elif state is State.CONFIRMING:
@@ -199,9 +210,32 @@ class Watcher:
             self._transition(State.MOVING, now_ms, pos, events)
             return
         if self._elapsed(self._idle_since, now_ms, self.settings.idle_delay_ms):
-            if self._try_arm(now_ms, pos, sample, events, reason="armed"):
+            if self._begin_settling(now_ms, pos, sample, events, reason="armed"):
                 return
         self._transition(State.ARMING, now_ms, pos, events)
+
+    def _step_settling(self, now_ms: float, pos: Point, moved: bool, sample: Sampler, events: list[Event]) -> None:
+        if moved:
+            self._disarm()
+            self._transition(State.MOVING, now_ms, pos, events, reason="moved")
+            return
+        assert self._watch_point is not None and self._candidate is not None
+        current = sample(self._watch_point)
+        delta = color_distance(current, self._candidate)
+        if delta > self.settings.color_threshold:
+            # Still changing: restart the steady window with this sample as the candidate.
+            self._candidate = current
+            self._settle_since = now_ms
+            events.append(self._event(EventKind.SAMPLE, now_ms, pos, delta=delta, elapsed_ms=0.0))
+            return
+        elapsed = now_ms - self._settle_since
+        events.append(self._event(EventKind.SAMPLE, now_ms, pos, delta=delta, elapsed_ms=elapsed))
+        if elapsed >= self.settings.persistence_ms - TIMING_SLACK_MS:
+            self._baseline = current
+            self._candidate = None
+            self._transition(
+                State.WATCHING, now_ms, pos, events, watch_point=self._watch_point, baseline=current, reason="settled"
+            )
 
     def _step_watching(self, now_ms: float, pos: Point, moved: bool, sample: Sampler, events: list[Event]) -> None:
         if moved:
@@ -257,7 +291,7 @@ class Watcher:
             return
         if self._elapsed(self._idle_since, now_ms, self.settings.idle_delay_ms):
             # Still idle: re-baseline on the post-click UI instead of re-triggering on it.
-            if self._try_arm(now_ms, pos, sample, events, reason="rebaseline"):
+            if self._begin_settling(now_ms, pos, sample, events, reason="rebaseline"):
                 return
         self._transition(State.ARMING, now_ms, pos, events, reason="cooldown-expired")
 
@@ -275,8 +309,8 @@ class Watcher:
             return True
         return False
 
-    def _try_arm(self, now_ms: float, pos: Point, sample: Sampler, events: list[Event], reason: str) -> bool:
-        """Capture a baseline and enter WATCHING. False if off the fixed target."""
+    def _begin_settling(self, now_ms: float, pos: Point, sample: Sampler, events: list[Event], reason: str) -> bool:
+        """Take a candidate baseline and enter SETTLING. False if off the fixed target."""
         target = self.settings.target
         if target is not None:
             distance = pixel_distance(pos, target)
@@ -298,12 +332,13 @@ class Watcher:
         else:
             assert self._anchor is not None
             watch_point = self._anchor
-        baseline = sample(watch_point)  # may raise; nothing has been mutated yet
+        candidate = sample(watch_point)  # may raise; nothing has been mutated yet
         if target is not None:
             self._anchor = target  # measure further movement from the target itself
         self._watch_point = watch_point
-        self._baseline = baseline
-        self._transition(State.WATCHING, now_ms, pos, events, watch_point=watch_point, baseline=baseline, reason=reason)
+        self._candidate = candidate
+        self._settle_since = now_ms
+        self._transition(State.SETTLING, now_ms, pos, events, watch_point=watch_point, reason=reason)
         return True
 
     def _rearm(self, now_ms: float, pos: Point, events: list[Event], reason: str) -> None:
@@ -318,7 +353,9 @@ class Watcher:
 
     def _disarm(self) -> None:
         self._baseline = None
+        self._candidate = None
         self._watch_point = None
+        self._settle_since = 0.0
         self._confirm_since = 0.0
 
     def _transition(
