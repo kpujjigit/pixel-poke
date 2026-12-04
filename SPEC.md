@@ -1,0 +1,128 @@
+# SPEC.md — Idle-Cursor Pixel Watcher & Auto-Clicker
+
+## 1. Purpose & Problem Statement
+
+Repeatedly clicking predictable confirmation controls (such as Allow prompts when Claude invokes an n8n MCP tool) creates unnecessary manual friction and context-switching overhead. `pixel-poke` watches the pixel color under a stationary mouse cursor and fires a single primary click only after the visual state changes persistently.
+
+## 2. Scope
+
+- **In scope:** Private, single-user local utility running on macOS and Windows; stationary cursor detection; averaged pixel/patch baseline sampling; persistent color-delta confirmation; cooldown gating; clean CLI lifecycle and logging.
+- **Out of scope:** Public distribution or packaging; browser or IDE extensions; OCR, template matching, or multi-step macro scripting; autonomous background clicking when the cursor is actively moving.
+
+## 3. Functional Requirements
+
+### 3.1 Cursor & Idle Tracking
+
+- Poll current cursor coordinates `(x, y)` on a fixed tick (`poll_interval_ms`).
+- Treat cursor movement greater than `move_tolerance_px` as active movement (`MOVING`), resetting idle timers and clearing any active baseline or persistence counter.
+- Once displacement stays within `move_tolerance_px` for at least `idle_delay_ms`, transition to baseline capture (`WATCHING`). The interval between coming to rest and baseline capture is `ARMING`.
+- **Watch point — cursor-following (primary mode):** the watch point is the position where the cursor came to rest. No coordinates are configured; parking the cursor over a control is what arms it.
+- **Watch point — fixed target (optional override):** when *both* `target_x_px` and `target_y_px` are set, the watcher arms only while the stationary cursor rests within `move_tolerance_px` of that point, samples the patch centered on it, and measures further movement from it. Leaving both `null` (the default) keeps cursor-following mode.
+- The pointer is never moved programmatically in either mode; clicks land at the current (stationary) cursor position.
+
+### 3.2 Pixel Sampling & Persistence Detection
+
+- Sample a square patch of radius `sample_radius_px` around the watch point `(x, y)` (default radius `1` → 3×3 pixels, averaged per RGB channel; radius `0` → 1×1 pixel).
+- Capture the baseline RGB tuple once `idle_delay_ms` completes.
+- Continue polling at `poll_interval_ms`. Compute RGB Euclidean distance `d` between baseline `(r0, g0, b0)` and current `(r1, g1, b1)`:
+
+```math
+d = \sqrt{(r_1 - r_0)^2 + (g_1 - g_0)^2 + (b_1 - b_0)^2}
+```
+
+- When `d > color_threshold`, accumulate elapsed time (or consecutive matching polls).
+- Trigger a single primary left-click at `(x, y)` only when the change persists for at least `persistence_ms` and the cursor remains within `move_tolerance_px` of the armed point. Persistence is measured in monotonic time from the first sample above threshold, so a click needs at least two consecutive above-threshold samples.
+- A sample at or below `color_threshold` during confirmation is flicker: the persistence timer resets and the original baseline is kept.
+
+### 3.3 Cooldown & Re-Baselining
+
+- After firing a click, enter `COOLDOWN` for `cooldown_ms`.
+- Do not fire additional clicks during `COOLDOWN`.
+- After `cooldown_ms` expires, capture a fresh baseline at the current stationary position (if still idle) rather than immediately re-triggering on the post-click UI state.
+- An unexpired cooldown survives pause/resume: resuming inside the cooldown window re-enters `COOLDOWN`.
+
+### 3.4 Lifecycle & Controls
+
+- Support starting in active or paused state (`--paused` flag or `start_paused`) so target placement can be verified safely.
+- Support pausing/resuming (`SIGUSR1` on macOS; `Ctrl+Break` / `SIGBREAK` on Windows) and immediate clean shutdown via SIGINT (`Ctrl+C`) or SIGTERM with zero queued clicks firing after exit.
+- `--dry-run` evaluates every gate and logs `[WOULD CLICK]` without dispatching OS mouse events.
+
+### 3.5 State Model
+
+| State | Meaning | Exits |
+| :---- | :---- | :---- |
+| `MOVING` | Cursor displaced more than `move_tolerance_px` on the latest poll. No sampling. | → `ARMING` once a poll lands within tolerance. |
+| `ARMING` | Cursor at rest; idle timer running. No sampling. | → `WATCHING` after `idle_delay_ms` (and on target, if set); → `MOVING` on movement. |
+| `WATCHING` | Baseline captured; patch sampled every poll. | → `CONFIRMING` when `d > color_threshold`; → `MOVING` on movement. |
+| `CONFIRMING` | Change detected; persistence timer running. | → click + `COOLDOWN` after `persistence_ms`; → `WATCHING` on flicker; → `MOVING` on movement. |
+| `COOLDOWN` | Inert after a click. No sampling, no clicks. | → `WATCHING` (fresh baseline) if still idle at expiry; otherwise `ARMING` / `MOVING`. |
+| `PAUSED` | Inert. Nothing is sampled or clicked. | → `ARMING` (or `COOLDOWN` if unexpired) on resume. |
+
+## 4. Configuration Schema (`config.example.json`)
+
+| Parameter | Type | Default | Valid range | Description |
+| :---- | :---- | :---- | :---- | :---- |
+| `poll_interval_ms` | integer | `150` | 16–2000 | Main loop polling frequency in milliseconds. |
+| `idle_delay_ms` | integer | `1500` | 250–600000, ≥ `poll_interval_ms` | Required stationary time before sampling baseline. |
+| `move_tolerance_px` | integer | `3` | 0–50 | Maximum pixel jitter allowed while considered stationary. |
+| `sample_radius_px` | integer | `1` | 0–25 | Patch radius around cursor to average (`1` = 3×3, `0` = 1×1). |
+| `color_threshold` | float | `25.0` | 1.0–441.0 | Minimum Euclidean color distance to detect change. |
+| `persistence_ms` | integer | `450` | 50–60000, ≥ `poll_interval_ms` | Duration the color delta must hold before firing a click. |
+| `cooldown_ms` | integer | `2000` | 250–600000 | Mandatory sleep interval after firing a click. |
+| `start_paused` | boolean | `false` | `true` / `false` | Whether to launch without arming the watcher immediately. |
+| `log_level` | string | `"INFO"` | `DEBUG`, `INFO`, `WARN`, `ERROR` | Logging verbosity. |
+| `target_x_px` | integer or null | `null` | -100000–100000 | Optional fixed-target X; must be set together with `target_y_px`. `null` = cursor-following. |
+| `target_y_px` | integer or null | `null` | -100000–100000 | Optional fixed-target Y; must be set together with `target_x_px`. `null` = cursor-following. |
+
+```json
+{
+  "poll_interval_ms": 150,
+  "idle_delay_ms": 1500,
+  "move_tolerance_px": 3,
+  "sample_radius_px": 1,
+  "color_threshold": 25.0,
+  "persistence_ms": 450,
+  "cooldown_ms": 2000,
+  "start_paused": false,
+  "log_level": "INFO",
+  "target_x_px": null,
+  "target_y_px": null
+}
+```
+
+### 4.1 Validation Rules
+
+- Types are strict: booleans are not integers, numeric strings are rejected, and `NaN` / `Infinity` are rejected. Integers are accepted for `color_threshold`.
+- Unknown keys are rejected, with a suggestion for likely typos or legacy names (e.g. `cooldown_duration_ms` → `cooldown_ms`).
+- `log_level` is matched case-insensitively and normalized to upper case.
+- Configuration errors are reported together, before any platform API is touched, and exit with code `2`.
+
+### 4.2 Resolution Order
+
+Later layers override earlier ones key by key:
+
+1. Built-in defaults (identical to `config.example.json`).
+2. `config.example.json` in the working directory, if present.
+3. `config.local.json` in the working directory, if present (git-ignored), **or** the file given with `--config`, which replaces this layer and must exist.
+4. CLI flags: `--paused` forces `start_paused: true`; `--debug` forces `log_level: "DEBUG"`.
+
+## 5. CLI Interface
+
+The canonical flag reference and output format live in `DESIGN-SYSTEM.md` §2–3; this table must stay identical to it.
+
+| Flag | Argument | Description | Default |
+| :---- | :---- | :---- | :---- |
+| `--config`, `-c` | `<path>` | Path to target configuration file. Replaces the `config.local.json` layer. | Layers `config.example.json`, then `config.local.json` (both optional, working directory). |
+| `--paused`, `-p` | None | Initial state flag. Starts engine in `PAUSED` mode. | Starts active (`ARMING` → `WATCHING` once the cursor is idle). |
+| `--dry-run`, `-n` | None | Evaluates triggers without dispatching OS mouse clicks. | `false` (real input events enabled). |
+| `--debug`, `-v` | None | Enables high-frequency per-poll telemetry and frame diffs. | `false` (state/click events only). |
+| `--help`, `-h` | None | Emits argument summary and runtime flag usage. | N/A |
+
+## 6. Acceptance Criteria
+
+- **Moving cursor safety:** Moving the pointer across a changing UI region never triggers a click.
+- **Flicker rejection:** A color shift lasting less than `persistence_ms` does not trigger a click.
+- **Persistent trigger:** A color shift greater than `color_threshold` lasting at least `persistence_ms` while the cursor is stationary fires exactly one click, then enters `cooldown_ms`.
+- **Clean termination:** `Ctrl+C` stops all loops and suppresses any pending click immediately.
+- **Dry run:** `--dry-run` never dispatches an OS click; it logs `DRY-RUN [WOULD CLICK]` and honors cooldown exactly like a live run.
+- **Paused start:** `--paused` neither samples the screen nor clicks until resumed, and resuming requires a fresh `idle_delay_ms`.
