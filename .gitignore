@@ -14,6 +14,11 @@ htmlcov/
 config.local.json
 *.local.json
 
+# --- Secrets: Sentry DSN and auth token (SECURITY.md §4) ---
+.env
+.env.*
+!.env.example
+
 # --- Logs & runtime dumps ---
 logs/
 *.log

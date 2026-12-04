@@ -4,7 +4,7 @@ Comprehensive engineering architecture and platform design specification for the
 
 ## 1. High-Level Structure
 
-The application is structured as a single-process local daemon and CLI utility separated into four decoupled modules. This design guarantees that hardware and OS-specific APIs remain strictly isolated from timing, calculation, and state transition algorithms.
+The application is structured as a single-process local daemon and CLI utility separated into five decoupled modules. This design guarantees that hardware and OS-specific APIs remain strictly isolated from timing, calculation, and state transition algorithms.
 
 | Module | Source | Core Responsibility | Key Invariants & Dependencies |
 | :---- | :---- | :---- | :---- |
@@ -12,6 +12,7 @@ The application is structured as a single-process local daemon and CLI utility s
 | **Platform Adapter** | `src/pixel_poke/platform.py` | OS-level I/O abstraction layer | Provides cursor telemetry, screen sampling, and virtual mouse input via native macOS (`CoreGraphics`) or Windows (`user32.dll` / GDI) APIs, reached through the pinned `mss` (capture) and `pynput` (cursor & click) libraries. |
 | **Watcher State Machine** | `src/pixel_poke/watcher.py` | Deterministic transition & math engine | Zero OS dependencies; fully deterministic state transitions evaluated via monotonic timestamps and pixel delta calculations. |
 | **CLI Entrypoint** | `src/pixel_poke/cli.py`, `__main__.py` | Process runtime orchestration | Signal handling (`SIGINT`, `SIGTERM`), argument parsing, daemon execution loop, and structured stdout event logging. |
+| **Telemetry** | `src/pixel_poke/telemetry.py` | Optional Sentry error & log reporting | Off unless `SENTRY_DSN` is set; reads only `SENTRY_DSN` / `SENTRY_ENVIRONMENT` from the environment or `.env`; forwards `INFO`+ log lines and runtime failures with privacy-hardened SDK options (`SECURITY.md` §4). Never on the decision path. |
 
 ### Module Breakdown
 
@@ -40,6 +41,13 @@ The application is structured as a single-process local daemon and CLI utility s
 - Drives the main event poll loop and pipes structured metrics to stdout.
 - Runs the pre-dispatch guard (stop flag, pending pause, live cursor position) before every click.
 
+#### 1.5 Telemetry
+
+- **Opt-in resolution:** merges the process environment over `.env` (environment wins, even when empty) and initializes `sentry_sdk` only when a DSN results. Without one, a no-op reporter is used and the SDK is never initialized.
+- **Log forwarding:** the CLI's `EventLog` hands every printed line at `INFO`+ to the reporter, which sends it as a Sentry log (with `key=value` fields as attributes) and records it as a breadcrumb. A failing reporter is ignored; the console line is already written.
+- **Issue capture:** the `Runner` reports fatal runtime errors, unexpected exceptions, and click-dispatch failures; `main()` reports exceptions that escape before it re-raises them. The client is flushed and closed (at most 2 s) before the process exits.
+- **Isolation:** the watcher and platform adapter know nothing about reporting. Tests inject an in-memory transport and run with `SENTRY_DSN` set empty, so the suite never sends data.
+
 ## 2. Data Flow
 
 The runtime loop evaluates input signals on a controlled schedule. The state machine operates as a pure transformation pipe receiving inputs and emitting discrete lifecycle events:
@@ -51,7 +59,7 @@ The runtime loop evaluates input signals on a controlled schedule. The state mac
 [OS Screen API]-> Pixel Patch -> Watcher State Machine -> [Decision: None | Click | Re-baseline]
                                                                |
                                                                +-> [OS Click API] (if not dry-run/paused)
-                                                               +-> [Stdout Logger]
+                                                               +-> [Stdout Logger] -> [Sentry logs] (opt-in, INFO+)
 ```
 
 ### Execution Pipeline

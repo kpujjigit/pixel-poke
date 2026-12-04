@@ -77,6 +77,25 @@ Resolution order, later wins: defaults < `config.example.json` < `config.local.j
 
 **Fixed-target mode (optional):** set both `target_x_px` and `target_y_px` to arm *only* when the cursor rests within `move_tolerance_px` of that point. This is safer if you often leave the cursor idle elsewhere. Find the coordinates by running `--paused --debug` and hovering: the paused debug lines print `pos=(x, y)`.
 
+## Error & log reporting (Sentry, optional)
+
+Off by default. When a DSN is configured, runtime failures become Sentry **issues** and every console line at `INFO`+ becomes a Sentry **log** (`DEBUG` lines stay local). The `READY` line shows `telemetry=sentry` or `telemetry=off`.
+
+1. `cp .env.example .env` in the directory you run `pixel-poke` from. `.env` is git-ignored.
+2. Fill in `SENTRY_DSN` (and optionally `SENTRY_ENVIRONMENT`, e.g. `macbook`).
+3. Run as usual and check for `telemetry=sentry` on the `READY` line.
+
+**What is sent:** the same non-semantic metrics the console prints (coordinates, RGB deltas, state tags, counters), plus stack traces for failures. **Not sent:** local variables, the command line, your hostname, user identity, or your home path (shown as `~`). **Kill switch:** `SENTRY_DSN= pixel-poke` turns reporting off for one run. Details: [`SECURITY.md` §4](SECURITY.md#4-telemetry-sentry-opt-in), [`SPEC.md` §3.6](SPEC.md#36-error--log-reporting-optional).
+
+**Releases (optional):** `SENTRY_AUTH_TOKEN`, `SENTRY_ORG`, and `SENTRY_PROJECT` in the same `.env` are for [`sentry-cli`](https://docs.sentry.io/cli/), which reads `.env` itself; pixel-poke never loads them. To create the release that events report and link its commits:
+
+```bash
+RELEASE="pixel-poke@$(python -c 'import pixel_poke; print(pixel_poke.__version__)')"
+sentry-cli releases new "$RELEASE"
+sentry-cli releases set-commits "$RELEASE" --auto   # needs Sentry's GitHub integration
+sentry-cli releases finalize "$RELEASE"
+```
+
 ## macOS setup (Screen Recording + Accessibility)
 
 macOS grants these permissions to the **app that hosts the process** (Terminal, iTerm2, VS Code, …), not to Python. Anything else you run from that app inherits them.
@@ -100,7 +119,8 @@ Retina displays need no configuration. The cursor (points) and the capture (nomi
 
 - Only the tiny patch under the cursor is ever captured. It is averaged in memory, and nothing is written to disk.
 - Logs contain only timestamps, coordinates, numeric color deltas, state tags, and counters. They never include window titles, text, or clipboard contents.
-- Keep machine-specific settings in `config.local.json` (git-ignored). Never commit screenshots or logs (`.gitignore` blocks common image and log formats).
+- Keep machine-specific settings in `config.local.json` and secrets in `.env` (both git-ignored). Never commit screenshots or logs (`.gitignore` blocks common image and log formats).
+- Sentry reporting is opt-in and sends only the console's non-semantic metrics plus failure stack traces (see above).
 
 ## Development
 
@@ -111,6 +131,7 @@ pytest                 # deterministic and headless (mock adapter, injected cloc
 - `tests/test_watcher.py`: pure state machine (movement cancel, arming, flicker, persistence, cooldown, pause, target mode).
 - `tests/test_cli.py`: runner + CLI (dry-run, paused, pre-dispatch guard, log format, noise suppression, summary).
 - `tests/test_e2e_signals.py`: real child process + real `SIGINT` / `SIGTERM` / `SIGUSR1` (POSIX).
+- `tests/test_telemetry.py`: Sentry opt-in resolution (`.env` vs environment), privacy options, log forwarding, and issue capture, all through an in-memory transport (nothing is sent).
 - `tests/test_docs_consistency.py`: fails if config keys or CLI flags drift between `SPEC.md`, `DESIGN-SYSTEM.md`, `config.example.json`, and the code.
 - `tests/test_platform_live.py`: opt-in (`PIXEL_POKE_LIVE_OS=1`) read-only checks of the real adapters. On Windows: DPI awareness, cursor read, patch capture. On macOS: the permission preflight APIs (queried without prompting), cursor read, display enumeration. They never click.
 
@@ -118,7 +139,7 @@ CI (`.github/workflows/ci.yml`) runs the suite on Linux, macOS and Windows with 
 
 ### Dependencies
 
-Direct dependencies are pinned exactly in `pyproject.toml` (`mss==10.2.0`, `pynput==1.8.2` on macOS/Windows, `pytest==9.2.0` for dev). `requirements.lock` pins the **full transitive tree with hashes** for macOS, Windows, and Linux. For a supply-chain-checked install:
+Direct dependencies are pinned exactly in `pyproject.toml` (`mss==10.2.0`, `pynput==1.8.2` on macOS/Windows, `sentry-sdk==2.77.0`, `pytest==9.2.0` for dev). `requirements.lock` pins the **full transitive tree with hashes** for macOS, Windows, and Linux. For a supply-chain-checked install:
 
 ```bash
 pip install --require-hashes -r requirements.lock

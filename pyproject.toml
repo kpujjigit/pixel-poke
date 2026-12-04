@@ -21,6 +21,8 @@ classifiers = [
 dependencies = [
     "mss==10.2.0",
     "pynput==1.8.2; sys_platform == 'darwin' or sys_platform == 'win32'",
+    # Optional error + log reporting; inert unless SENTRY_DSN is set (SECURITY.md §4).
+    "sentry-sdk==2.77.0",
 ]
 
 [project.optional-dependencies]

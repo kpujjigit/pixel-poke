@@ -10,6 +10,7 @@ import pytest
 
 from pixel_poke.cli import build_parser
 from pixel_poke.config import DEFAULTS
+from pixel_poke.telemetry import ENV_KEYS
 
 REPO = Path(__file__).resolve().parents[1]
 SPEC = (REPO / "SPEC.md").read_text(encoding="utf-8")
@@ -115,8 +116,26 @@ def test_claude_md_imports_agents_md():
 
 def test_gitignore_blocks_local_config_logs_and_screenshots():
     ignored = (REPO / ".gitignore").read_text(encoding="utf-8").splitlines()
-    for pattern in ("config.local.json", ".venv/", "__pycache__/", "*.log", "*.png", "screenshots/"):
+    for pattern in ("config.local.json", ".venv/", "__pycache__/", "*.log", "*.png", "screenshots/", ".env", "!.env.example"):
         assert pattern in ignored, pattern
+
+
+# ---------------------------------------------------------------------- telemetry env vars
+def test_spec_lists_exactly_the_env_keys_the_runtime_reads():
+    keys = [cell.strip("`") for cell in table_first_column(section(SPEC, "### 3.6"))]
+    assert keys == list(ENV_KEYS)
+
+
+def test_env_example_has_every_key_and_no_values():
+    lines = [
+        line.strip()
+        for line in (REPO / ".env.example").read_text(encoding="utf-8").splitlines()
+        if line.strip() and not line.lstrip().startswith("#")
+    ]
+    keys = [line.partition("=")[0] for line in lines]
+    assert all(line.endswith("=") for line in lines), "the template must never carry values"
+    assert set(ENV_KEYS) <= set(keys)
+    assert {"SENTRY_AUTH_TOKEN", "SENTRY_ORG", "SENTRY_PROJECT"} <= set(keys)
 
 
 def test_example_config_has_no_paths_or_identities():

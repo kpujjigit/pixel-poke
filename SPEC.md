@@ -58,6 +58,22 @@ d = \sqrt{(r_1 - r_0)^2 + (g_1 - g_0)^2 + (b_1 - b_0)^2}
 | `COOLDOWN` | Inert after a click. No sampling, no clicks. | → `WATCHING` (fresh baseline) if still idle at expiry; otherwise `ARMING` / `MOVING`. |
 | `PAUSED` | Inert. Nothing is sampled or clicked. | → `ARMING` (or `COOLDOWN` if unexpired) on resume. |
 
+### 3.6 Error & Log Reporting (Optional)
+
+Reporting to Sentry is off unless a DSN is configured. It is configured through environment variables, never through the JSON config, so a secret can never land in `config.example.json`. Each key is read from the process environment, else from `.env` in the working directory (git-ignored; template: `.env.example`). A key set in the environment wins even when empty, so `SENTRY_DSN= pixel-poke` disables reporting for one run.
+
+| Variable | Read by | Description |
+| :---- | :---- | :---- |
+| `SENTRY_DSN` | pixel-poke | Project DSN. Empty or unset: reporting off. |
+| `SENTRY_ENVIRONMENT` | pixel-poke | Optional Sentry environment name (SDK default: `production`). |
+
+- **Logs:** every console line at `INFO` and above is forwarded verbatim as a Sentry log, with its `key=value` fields as `pixel_poke.<key>` attributes. `DEBUG` lines are never forwarded.
+- **Issues:** fatal runtime errors (exit 1), unexpected exceptions, and failed click dispatches are reported as Sentry issues, carrying recent log lines as breadcrumbs and the resolved config as context.
+- **Release:** events carry `release=pixel-poke@<version>`.
+- **Fail-safe:** a `.env` that cannot be read or a malformed DSN logs `WARN sentry_disabled …` and the run continues with reporting off.
+
+`SENTRY_AUTH_TOKEN`, `SENTRY_ORG`, and `SENTRY_PROJECT` belong to `sentry-cli` release management and are never read by pixel-poke (`SECURITY.md` §4).
+
 ## 4. Configuration Schema (`config.example.json`)
 
 | Parameter | Type | Default | Valid range | Description |
@@ -126,3 +142,4 @@ The canonical flag reference and output format live in `DESIGN-SYSTEM.md` §2–
 - **Clean termination:** `Ctrl+C` stops all loops and suppresses any pending click immediately.
 - **Dry run:** `--dry-run` never dispatches an OS click; it logs `DRY-RUN [WOULD CLICK]` and honors cooldown exactly like a live run.
 - **Paused start:** `--paused` neither samples the screen nor clicks until resumed, and resuming requires a fresh `idle_delay_ms`.
+- **Reporting is opt-in:** with no `SENTRY_DSN`, nothing is sent and the `READY` line shows `telemetry=off`; a bad DSN never stops a run.

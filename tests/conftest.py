@@ -78,6 +78,13 @@ def of_kind(events: list[Event], kind: EventKind) -> list[Event]:
     return [e for e in events if e.kind is kind]
 
 
+@pytest.fixture(autouse=True)
+def _no_real_telemetry(monkeypatch):
+    """Never report test runs: an empty SENTRY_DSN beats any .env, here and in child processes."""
+    monkeypatch.setenv("SENTRY_DSN", "")
+    monkeypatch.setenv("SENTRY_AGENT_HINTS", "0")  # sentry-sdk's setup hints would clutter output
+
+
 @pytest.fixture
 def driver() -> Driver:
     return Driver(Watcher(make_settings()))

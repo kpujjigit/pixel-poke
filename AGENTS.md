@@ -8,7 +8,7 @@ Assist in implementing, testing, and refining `pixel-poke` in accordance with `S
 
 - **Respect module boundaries:** Keep OS screen/mouse/click calls inside the platform adapter layer; keep state machine and color-delta math testable without live OS screen capture or real mouse movement.
 - **Preserve safety invariants:** Never weaken stationary-cursor checks, persistence requirements, or cooldown behavior without explicit instruction and updated tests.
-- **No sensitive data or binaries in git:** Never commit screenshots, log dumps, credentials, or `config.local.json`.
+- **No sensitive data or binaries in git:** Never commit screenshots, log dumps, credentials, `.env`, or `config.local.json`.
 - **Update docs with behavior changes:** If CLI flags, config keys, or state transitions change, update `SPEC.md` and `DESIGN-SYSTEM.md` in the same change.
 
 ## 3. Allowed Tools & Commands

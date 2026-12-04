@@ -17,14 +17,16 @@ import signal
 import sys
 import time
 import traceback
-from collections.abc import Callable, Iterable, Sequence
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from dataclasses import dataclass
 from datetime import datetime
+from pathlib import Path
 from typing import Any, TextIO
 
 from pixel_poke import __version__
-from pixel_poke.config import Config, ConfigError, load_config
+from pixel_poke.config import Config, ConfigError, LoadedConfig, load_config
 from pixel_poke.platform import PlatformAdapter, PlatformError, create_adapter
+from pixel_poke.telemetry import StartTelemetry, Telemetry, resolve_settings, start_telemetry
 from pixel_poke.watcher import RGB, Event, EventKind, Point, State, Watcher, WatcherSettings, pixel_distance
 
 LEVELS = {"DEBUG": 10, "INFO": 20, "WARN": 30, "ERROR": 40}
@@ -65,12 +67,23 @@ def fmt_duration(seconds: float) -> str:
 
 
 class EventLog:
-    """Fixed-column event stream. Timestamps are display-only wall-clock values."""
+    """Fixed-column event stream. Timestamps are display-only wall-clock values.
 
-    def __init__(self, stream: TextIO, level: str = "INFO", wallclock: Callable[[], datetime] = datetime.now) -> None:
+    ``sink`` receives every line that passes the level filter (level, tag, message); the
+    telemetry layer uses it to forward lines to Sentry. A failing sink never breaks logging.
+    """
+
+    def __init__(
+        self,
+        stream: TextIO,
+        level: str = "INFO",
+        wallclock: Callable[[], datetime] = datetime.now,
+        sink: Callable[[str, str, str], None] | None = None,
+    ) -> None:
         self.stream = stream
         self.threshold = LEVELS[level]
         self._wallclock = wallclock
+        self.sink = sink
 
     def enabled(self, level: str) -> bool:
         return LEVELS[level] >= self.threshold
@@ -81,6 +94,11 @@ class EventLog:
         stamp = self._wallclock().strftime("%H:%M:%S.%f")[:-3]
         self.stream.write(f"{stamp} | {tag[:TAG_WIDTH]:<{TAG_WIDTH}} | {message}".rstrip() + "\n")
         self.stream.flush()
+        if self.sink is not None:
+            try:
+                self.sink(level, tag, message)
+            except Exception:  # reporting is best-effort; the console line is already out
+                pass
 
     def debug(self, tag: str, message: str = "") -> None:
         self.emit("DEBUG", tag, message)
@@ -130,11 +148,13 @@ class Runner:
         layers: Sequence[str] = ("defaults",),
         monotonic: Callable[[], float] = time.monotonic,
         sleep: Callable[[float], None] = time.sleep,
+        telemetry: Telemetry | None = None,
     ) -> None:
         self.config = config
         self.adapter = adapter
         self.log = log
         self.dry_run = dry_run
+        self.telemetry = telemetry or Telemetry()
         self.layers = tuple(layers)
         self._monotonic = monotonic
         self._sleep = sleep
@@ -188,10 +208,12 @@ class Runner:
             self.request_stop(signal.SIGINT)
         except _FatalError as exc:
             self.log.error(str(exc))
+            self.telemetry.capture_exception(exc)
             self.termination = "fatal error (exit 1)"
             exit_code = EXIT_RUNTIME
         except Exception as exc:  # defensive: log the type only (SECURITY.md §3)
             self.log.error(f"unexpected_error={type(exc).__name__}")
+            self.telemetry.capture_exception(exc)
             if self.log.enabled("DEBUG"):
                 traceback.print_exc(file=sys.stderr)
             self.termination = f"unexpected {type(exc).__name__} (exit 1)"
@@ -362,6 +384,7 @@ class Runner:
             self.adapter.click()
         except Exception as exc:
             self.log.warn(f"click_failed error={type(exc).__name__}")
+            self.telemetry.capture_exception(exc)
             return suppress("click-error")
         self.stats.clicks += 1
         self.log.info(
@@ -379,7 +402,7 @@ class Runner:
             "READY",
             f"version={__version__} pid={os.getpid()} platform={self.adapter.name} {mode} "
             f"dry_run={fmt_bool(self.dry_run)} poll={fmt_ms(cfg.poll_interval_ms)} patch={size}x{size}px "
-            f"layers={'+'.join(self.layers)} pause_signal={PAUSE_SIGNAL_NAME}",
+            f"layers={'+'.join(self.layers)} pause_signal={PAUSE_SIGNAL_NAME} telemetry={self.telemetry.status}",
         )
 
     def summary_lines(self) -> list[str]:
@@ -463,6 +486,8 @@ def main(
     sleep: Callable[[float], None] = time.sleep,
     wallclock: Callable[[], datetime] = datetime.now,
     install_signals: bool = True,
+    environ: Mapping[str, str] | None = None,
+    telemetry_factory: StartTelemetry = start_telemetry,
 ) -> int:
     """Run pixel-poke and return its exit code (argparse itself exits on usage errors / --help).
 
@@ -485,7 +510,42 @@ def main(
             print(f"  - {problem}", file=err)
         return EXIT_USAGE
 
-    log = EventLog(out, loaded.config.log_level, wallclock)
+    settings, telemetry_warnings = resolve_settings(
+        os.environ if environ is None else environ, search_dir if search_dir is not None else Path.cwd()
+    )
+    telemetry, init_warnings = telemetry_factory(settings)
+    log = EventLog(out, loaded.config.log_level, wallclock, sink=telemetry.log)
+    for warning in (*telemetry_warnings, *init_warnings):
+        log.warn(warning)
+    config = loaded.config
+    telemetry.set_run_context(
+        {
+            "dry_run": fmt_bool(args.dry_run),
+            "mode": "cursor" if config.target is None else "target",
+            "start_paused": fmt_bool(config.start_paused),
+        },
+        config.to_dict(),
+    )
+    try:
+        return _run(args, loaded, log, telemetry, adapter_factory, monotonic, sleep, install_signals)
+    except Exception as exc:
+        # Report before close(): sys.excepthook would run after the client is shut down.
+        telemetry.capture_exception(exc)
+        raise
+    finally:
+        telemetry.close()
+
+
+def _run(
+    args: argparse.Namespace,
+    loaded: LoadedConfig,
+    log: EventLog,
+    telemetry: Telemetry,
+    adapter_factory: Callable[[], PlatformAdapter] | None,
+    monotonic: Callable[[], float],
+    sleep: Callable[[float], None],
+    install_signals: bool,
+) -> int:
     adapter: PlatformAdapter | None = None
     try:
         adapter = (adapter_factory or create_adapter)()
@@ -509,6 +569,7 @@ def main(
         layers=loaded.layers,
         monotonic=monotonic,
         sleep=sleep,
+        telemetry=telemetry,
     )
     previous = install_signal_handlers(runner) if install_signals else {}
     try:

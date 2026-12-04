@@ -59,7 +59,7 @@ Log lines must adhere to strict tabular column formatting:
 
 | Tag | Level | Emitted when |
 | :---- | :---- | :---- |
-| `READY   ` | INFO | Startup: pid, platform, mode, dry-run, patch size, config layers, pause signal. |
+| `READY   ` | INFO | Startup: pid, platform, mode, dry-run, patch size, config layers, pause signal, telemetry (`sentry` or `off`). |
 | `WATCHING` | INFO | Baseline captured (armed, or re-baselined after cooldown). |
 | `TRIGGER ` | INFO | Delta crossed `color_threshold`; persistence timer starts (`CONFIRMING`). |
 | `CLICK   ` | INFO | Click dispatched; cooldown begins. |
@@ -71,12 +71,18 @@ Log lines must adhere to strict tabular column formatting:
 | `ARMING  ` | DEBUG | Cursor came to rest and the idle timer started, or the cursor idles off the fixed target. |
 | `COOLDOWN` | DEBUG | Cooldown entered. |
 | `DEBUG   ` | DEBUG | Per-poll telemetry while sampling, and cursor position while paused. |
-| `WARN    ` | WARN | Recoverable problem (e.g. a failed screen sample or missing optional permission). |
+| `WARN    ` | WARN | Recoverable problem (e.g. a failed screen sample, missing optional permission, or `sentry_disabled` reporting setup). |
 | `ERROR   ` | ERROR | Fatal problem; the process exits. |
 
 `CONFIRMING` has no tag of its own: the `TRIGGER` line marks entry into it.
 
 ### Event Formatting Examples
+
+#### Startup
+
+```text
+15:40:10.601 | READY    | version=0.1.0 pid=48213 platform=macos mode=cursor dry_run=false poll=150ms patch=3x3px layers=defaults+example+local pause_signal=SIGUSR1 telemetry=off
+```
 
 #### Normal State Transitions & Action Events
 
@@ -103,6 +109,10 @@ Emits incremental evaluations per 150ms poll cycle without cluttering standard r
 15:40:12.404 | TRIGGER  | pos=(1420, 880) delta=69.0 threshold=25.0
 15:40:12.554 | DEBUG    | state=CONFIRMING pos=(1420, 880) sample_delta=68.8 threshold=25.0 elapsed_persistence=150ms
 ```
+
+### Telemetry Forwarding
+
+When Sentry reporting is enabled (`SPEC.md` §3.6), each line printed at `INFO` and above is also sent as a Sentry log: the body is `TAG message` exactly as printed (without the timestamp), severity follows the line's level, and every `key=value` field becomes a `pixel_poke.<key>` attribute (plain numbers stay numeric; `pos=(x, y)` stays a string). `DEBUG` lines are never forwarded, so `--debug` adds no network traffic. The console output is identical whether reporting is on or off, apart from the `READY` line's `telemetry=` field.
 
 ### Noise Suppression Standards
 
