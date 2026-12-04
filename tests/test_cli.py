@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import io
 import json
-import os
 import re
 import signal
 from pathlib import Path
@@ -12,7 +11,7 @@ from pathlib import Path
 import pytest
 
 from conftest import BRIGHT, DARK, FIXED_WALLCLOCK, FakeClock, Harness
-from pixel_poke.cli import build_parser, fmt_duration, main
+from pixel_poke.cli import PAUSE_SIGNAL, PAUSE_SIGNAL_NAME, build_parser, fmt_duration, main
 from pixel_poke.platform import MockAdapter, PlatformError
 from pixel_poke.watcher import State
 
@@ -361,7 +360,9 @@ def run_main(tmp_path: Path, argv, *, stop_ms: float = 3_000, adapter: MockAdapt
     def sleep(seconds):
         clock.sleep(seconds)
         if clock.elapsed_ms() >= stop_ms:
-            os.kill(os.getpid(), signal.SIGINT)  # real signal through the installed handler
+            # Real signal through the installed handler. raise_signal, not os.kill: on Windows
+            # os.kill(pid, SIGINT) is TerminateProcess and would kill the test runner.
+            signal.raise_signal(signal.SIGINT)
 
     code = main(
         argv,
@@ -423,23 +424,27 @@ def test_main_platform_error_exits_1(tmp_path: Path):
     assert adapter.closed
 
 
-@pytest.mark.skipif(not hasattr(signal, "SIGUSR1"), reason="POSIX pause signal")
-def test_main_sigusr1_toggles_pause(tmp_path: Path):
+def test_main_installs_platform_pause_handler(tmp_path: Path):
+    """SIGUSR1 on POSIX, SIGBREAK on Windows. Real SIGUSR1 delivery is covered in test_e2e_signals."""
+    assert PAUSE_SIGNAL is not None
     clock = FakeClock()
     out = io.StringIO()
     adapter = MockAdapter(pos=(500, 400), rgb=DARK, clock=clock.elapsed_ms)
-    sent = {"usr1": False}
+    toggled = {"done": False}
 
     def sleep(seconds):
         clock.sleep(seconds)
-        if clock.elapsed_ms() >= 500 and not sent["usr1"]:
-            sent["usr1"] = True
-            os.kill(os.getpid(), signal.SIGUSR1)
+        if clock.elapsed_ms() >= 500 and not toggled["done"]:
+            toggled["done"] = True
+            handler = signal.getsignal(PAUSE_SIGNAL)
+            assert callable(handler), "pause handler not installed"
+            handler(PAUSE_SIGNAL, None)
         if clock.elapsed_ms() >= 3_000:
-            os.kill(os.getpid(), signal.SIGINT)
+            signal.raise_signal(signal.SIGINT)
 
     code = main(["--paused"], adapter_factory=lambda: adapter, stdout=out, search_dir=str(tmp_path),
                 monotonic=clock.monotonic, sleep=sleep, wallclock=lambda: FIXED_WALLCLOCK)
     assert code == 130
     tags = [line.split(" | ")[1].strip() for line in out.getvalue().splitlines() if " | " in line]
     assert tags[:4] == ["READY", "PAUSED", "RESUMED", "WATCHING"]
+    assert f"pause_signal={PAUSE_SIGNAL_NAME}" in out.getvalue()

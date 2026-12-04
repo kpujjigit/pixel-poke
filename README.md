@@ -112,6 +112,9 @@ pytest                 # deterministic and headless (mock adapter, injected cloc
 - `tests/test_cli.py`: runner + CLI (dry-run, paused, pre-dispatch guard, log format, noise suppression, summary).
 - `tests/test_e2e_signals.py`: real child process + real `SIGINT` / `SIGTERM` / `SIGUSR1` (POSIX).
 - `tests/test_docs_consistency.py`: fails if config keys or CLI flags drift between `SPEC.md`, `DESIGN-SYSTEM.md`, `config.example.json`, and the code.
+- `tests/test_platform_live.py`: opt-in (`PIXEL_POKE_LIVE_OS=1`) read-only checks of the real adapters. On Windows: DPI awareness, cursor read, patch capture. On macOS: the permission preflight APIs (queried without prompting), cursor read, display enumeration. They never click.
+
+CI (`.github/workflows/ci.yml`) runs the suite on Linux, macOS and Windows with Python 3.11 and 3.13. It installs from the hashed lockfile and sets `PIXEL_POKE_LIVE_OS=1`. Its actions are pinned to commit SHAs.
 
 ### Dependencies
 
