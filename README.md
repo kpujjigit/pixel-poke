@@ -23,12 +23,14 @@ MOVING ──rest──▶ ARMING ──idle_delay_ms──▶ SETTLING ◀─�
                                             CLICK ──▶ COOLDOWN ─────────────────────────────────┘
 
 Any movement > move_tolerance_px, in any state: back to MOVING (a pending click is cancelled).
+A change that only undoes the last click (the prompt leaving): CONFIRMING → SETTLING, no click.
 ```
 
 - **Stationary only:** moving the mouse more than `move_tolerance_px` cancels everything, including a pending click.
 - **Stable baseline:** the reference color is accepted only after it holds steady for `persistence_ms`, so a toast or hover effect that happens to be on screen when it arms never becomes the baseline (and its disappearance never triggers a click).
 - **Persistence:** the averaged 3×3 patch must differ from the baseline (RGB distance > `color_threshold`) for `persistence_ms`. Shorter flickers are ignored.
 - **Cooldown + re-baseline:** after a click it stays inert for `cooldown_ms`, then settles a fresh baseline of the post-click UI, so it never clicks the same change twice. A prompt that appears in that window (`cooldown_ms + persistence_ms`, 2.45 s by default) becomes part of the baseline and is not clicked.
+- **Disappearance guard:** once a click has been seen to dismiss its prompt, pixel-poke knows the background at that spot. A change back to it, or away from something that looks like the prompt it clicked, is the prompt *leaving*, so it is logged as `SUPPRESS reason=disappeared` and never clicked. The memory is dropped whenever you move the mouse.
 - **Pre-dispatch guard:** right before clicking, it re-checks the stop flag, any pause request, and the live cursor position.
 - **Never moves your pointer:** it clicks where the cursor already is.
 

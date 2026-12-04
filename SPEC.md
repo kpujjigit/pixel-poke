@@ -39,7 +39,11 @@ d = \sqrt{(r_1 - r_0)^2 + (g_1 - g_0)^2 + (b_1 - b_0)^2}
 - After firing a click, enter `COOLDOWN` for `cooldown_ms`.
 - Do not fire additional clicks during `COOLDOWN`.
 - After `cooldown_ms` expires, settle a fresh baseline (§3.2) at the current stationary position (if still idle) rather than immediately re-triggering on the post-click UI state.
-- **Known limitation:** anything that appears during the cooldown or the settle window and then stays (e.g. a second prompt) becomes part of the baseline and is not clicked, and its later disappearance is itself a persistent change that does trigger a click. Successive prompts at the same spot should be more than `cooldown_ms + persistence_ms` apart.
+- **Disappearance guard:** a persistent change that undoes the last click is never clicked. When a click fires, the watcher records the pre-click baseline (the background) and the clicked color (the prompt). It trusts that record only once the first baseline settled after the cooldown is within `color_threshold` of the background, i.e. the click was seen to dismiss what it clicked. With a trusted record, a change that has persisted for `persistence_ms` is suppressed (`SUPPRESS reason=disappeared`, no click, no cooldown) and the revealed UI is settled as the new baseline when either:
+  - the current patch is within `color_threshold` of the background (the patch returned to it), or
+  - the baseline being left is within `color_threshold` of the clicked color (the thing leaving looks like the prompt).
+- **Guard memory:** the record belongs to one watch point. It is dropped whenever the cursor moves beyond `move_tolerance_px` (in any state, cooldown included), and on pause, reset, or shutdown. A click that was not seen to dismiss anything teaches nothing, so starting with the cursor on a prompt that is already showing cannot invert the guard.
+- **Known limitation:** anything that appears during the cooldown or the settle window and then stays (e.g. a second prompt) becomes part of the baseline and is not clicked; prompts that must all be clicked should be more than `cooldown_ms + persistence_ms` apart. Once one click at the watch point has been seen to dismiss its prompt, that baselined prompt's later disappearance is suppressed by the guard; before then (the first click after the cursor came to rest), it still triggers a click.
 - An unexpired cooldown survives pause/resume: resuming inside the cooldown window re-enters `COOLDOWN`.
 
 ### 3.4 Lifecycle & Controls
@@ -56,7 +60,7 @@ d = \sqrt{(r_1 - r_0)^2 + (g_1 - g_0)^2 + (b_1 - b_0)^2}
 | `ARMING` | Cursor at rest; idle timer running. No sampling. | → `SETTLING` after `idle_delay_ms` (and on target, if set); → `MOVING` on movement. |
 | `SETTLING` | Candidate baseline sampled every poll; must hold within `color_threshold` for `persistence_ms`. A larger change restarts the window. No clicks. | → `WATCHING` once steady for `persistence_ms`; → `MOVING` on movement. |
 | `WATCHING` | Stable baseline accepted; patch sampled every poll. | → `CONFIRMING` when `d > color_threshold`; → `MOVING` on movement. |
-| `CONFIRMING` | Change detected; persistence timer running. | → click + `COOLDOWN` after `persistence_ms`; → `WATCHING` on flicker; → `MOVING` on movement. |
+| `CONFIRMING` | Change detected; persistence timer running. | → click + `COOLDOWN` after `persistence_ms`; → `SETTLING` without a click if the change is a disappearance (§3.3); → `WATCHING` on flicker; → `MOVING` on movement. |
 | `COOLDOWN` | Inert after a click. No sampling, no clicks. | → `SETTLING` (fresh baseline) if still idle at expiry; otherwise `ARMING` / `MOVING`. |
 | `PAUSED` | Inert. Nothing is sampled or clicked. | → `ARMING` (or `COOLDOWN` if unexpired) on resume. |
 
@@ -141,6 +145,7 @@ The canonical flag reference and output format live in `DESIGN-SYSTEM.md` §2–
 - **Moving cursor safety:** Moving the pointer across a changing UI region never triggers a click.
 - **Flicker rejection:** A color shift lasting less than `persistence_ms` does not trigger a click.
 - **Stable baseline:** A transient shorter than `persistence_ms` that is on screen when the watcher arms or re-baselines never becomes the baseline, so its disappearance never triggers a click.
+- **Disappearance guard:** After a click has been seen to dismiss its prompt, a later prompt that became the baseline during the cooldown or settle window is not clicked when it disappears (`SUPPRESS reason=disappeared`), and a new prompt appearing on the background is still clicked.
 - **Persistent trigger:** A color shift greater than `color_threshold` lasting at least `persistence_ms` while the cursor is stationary fires exactly one click, then enters `cooldown_ms`.
 - **Clean termination:** `Ctrl+C` stops all loops and suppresses any pending click immediately.
 - **Dry run:** `--dry-run` never dispatches an OS click; it logs `DRY-RUN [WOULD CLICK]` and honors cooldown exactly like a live run.

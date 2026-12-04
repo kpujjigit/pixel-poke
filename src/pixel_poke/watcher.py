@@ -14,6 +14,16 @@ has held within ``color_threshold`` of a candidate for ``persistence_ms``. A tra
 screen at that moment (a toast, a hover effect) is therefore never baked into the baseline,
 which would otherwise turn its disappearance into a "persistent change" and an errant click.
 
+Disappearance guard: a change that undoes the last click is never clicked. After a click the
+watcher remembers the pre-click baseline (the background) and the color it clicked (the
+prompt), but only trusts that memory once the first baseline settled after the cooldown
+matches the background again, i.e. the click was seen to dismiss what it clicked. From then
+on, a persistent change is suppressed (``reason=disappeared``) and re-settled when it returns
+the patch to the background, or when the baseline it leaves looks like the clicked prompt.
+That is a prompt that appeared during the cooldown or the settle window, became the
+baseline, and has now gone. The memory is dropped whenever the cursor moves, or the watcher
+pauses or resets, since it describes one watch point.
+
 ``step()`` returns a list of ``Event`` objects describing what happened. The caller (CLI)
 decides what to log and performs the side effect for ``EventKind.CLICK``.
 
@@ -126,6 +136,10 @@ class Watcher:
         self._confirm_since = 0.0
         self._cooldown_until: float | None = None
         self._off_target_reported = False
+        # Disappearance guard: (background, clicked color) from the last click, unconfirmed
+        # until the post-cooldown baseline matches the background; then it is trusted.
+        self._unconfirmed_click: tuple[RGB, RGB] | None = None
+        self._last_dismissed: tuple[RGB, RGB] | None = None
 
     # ------------------------------------------------------------------ queries
     @property
@@ -143,6 +157,11 @@ class Watcher:
     @property
     def anchor(self) -> Point | None:
         return self._anchor
+
+    @property
+    def guard_memory(self) -> tuple[RGB, RGB] | None:
+        """(background, clicked color) of the last click seen to dismiss its prompt, if any."""
+        return self._last_dismissed
 
     # ------------------------------------------------------------------ inputs
     def step(self, now_ms: float, pos: Point, sample: Sampler) -> list[Event]:
@@ -172,6 +191,7 @@ class Watcher:
         if self._state is State.CONFIRMING:
             events.append(self._suppress_event(now_ms, pos, State.PAUSED, "paused"))
         self._disarm()
+        self._forget_clicks()
         self._anchor = None
         self._transition(State.PAUSED, now_ms, pos, events, reason=reason)
         return events
@@ -192,6 +212,7 @@ class Watcher:
         if self._state is State.CONFIRMING:
             events.append(self._suppress_event(now_ms, pos, State.ARMING, reason))
         self._disarm()
+        self._forget_clicks()
         self._rearm(now_ms, pos, events, reason=reason)
         return events
 
@@ -201,6 +222,7 @@ class Watcher:
         if self._state is State.CONFIRMING:
             events.append(self._suppress_event(now_ms, pos, State.PAUSED, "shutdown"))
         self._disarm()
+        self._forget_clicks()
         self._state = State.PAUSED
         return events
 
@@ -231,6 +253,7 @@ class Watcher:
         elapsed = now_ms - self._settle_since
         events.append(self._event(EventKind.SAMPLE, now_ms, pos, delta=delta, elapsed_ms=elapsed))
         if elapsed >= self.settings.persistence_ms - TIMING_SLACK_MS:
+            self._confirm_last_click(current)
             self._baseline = current
             self._candidate = None
             self._transition(
@@ -258,28 +281,41 @@ class Watcher:
             self._transition(State.MOVING, now_ms, pos, events, reason="moved")
             return
         assert self._watch_point is not None and self._baseline is not None
-        delta = color_distance(sample(self._watch_point), self._baseline)
+        current = sample(self._watch_point)
+        delta = color_distance(current, self._baseline)
         events.append(self._event(EventKind.SAMPLE, now_ms, pos, delta=delta, elapsed_ms=elapsed))
         if delta <= self.settings.color_threshold:
             # Flicker: the change did not persist. Keep the original baseline.
             events.append(self._suppress_event(now_ms, pos, State.WATCHING, "flicker", delta=delta))
             self._transition(State.WATCHING, now_ms, pos, events, watch_point=self._watch_point, reason="flicker")
             return
-        if elapsed >= self.settings.persistence_ms - TIMING_SLACK_MS:
-            self._cooldown_until = now_ms + self.settings.cooldown_ms
-            events.append(
-                self._event(
-                    EventKind.CLICK,
-                    now_ms,
-                    pos,
-                    state=State.COOLDOWN,
-                    delta=delta,
-                    elapsed_ms=elapsed,
-                    cooldown_ms=self.settings.cooldown_ms,
-                )
+        if elapsed < self.settings.persistence_ms - TIMING_SLACK_MS:
+            return
+        if self._is_disappearance(current):
+            # The change undoes the last click (a baselined prompt has gone): never click it.
+            # Settle the revealed UI as the new baseline instead.
+            events.append(self._suppress_event(now_ms, pos, State.SETTLING, "disappeared", delta=delta))
+            self._baseline = None
+            self._candidate = current
+            self._settle_since = now_ms
+            self._transition(State.SETTLING, now_ms, pos, events, watch_point=self._watch_point, reason="disappeared")
+            return
+        # Persistent change: record what was clicked on what, for the disappearance guard.
+        self._unconfirmed_click = (self._baseline, current)
+        self._cooldown_until = now_ms + self.settings.cooldown_ms
+        events.append(
+            self._event(
+                EventKind.CLICK,
+                now_ms,
+                pos,
+                state=State.COOLDOWN,
+                delta=delta,
+                elapsed_ms=elapsed,
+                cooldown_ms=self.settings.cooldown_ms,
             )
-            self._disarm()
-            self._transition(State.COOLDOWN, now_ms, pos, events, cooldown_ms=self.settings.cooldown_ms)
+        )
+        self._disarm()
+        self._transition(State.COOLDOWN, now_ms, pos, events, cooldown_ms=self.settings.cooldown_ms)
 
     def _step_cooldown(self, now_ms: float, pos: Point, moved: bool, sample: Sampler, events: list[Event]) -> None:
         assert self._cooldown_until is not None
@@ -306,8 +342,35 @@ class Watcher:
             self._anchor = pos
             self._idle_since = now_ms
             self._off_target_reported = False
+            self._forget_clicks()  # in any state, cooldown included: the memory described the old spot
             return True
         return False
+
+    def _confirm_last_click(self, settled: RGB) -> None:
+        """First baseline after a click: trust the click's memory only if it dismissed its prompt."""
+        if self._unconfirmed_click is None:
+            return
+        background, clicked = self._unconfirmed_click
+        self._unconfirmed_click = None
+        if color_distance(settled, background) <= self.settings.color_threshold:
+            self._last_dismissed = (background, clicked)
+        # Otherwise the clicked color (or something new) is still there: ambiguous, so learn
+        # nothing and keep any earlier trusted memory.
+
+    def _is_disappearance(self, current: RGB) -> bool:
+        """True if this persistent change undoes the last trusted click instead of being a new prompt."""
+        if self._last_dismissed is None:
+            return False
+        assert self._baseline is not None
+        background, clicked = self._last_dismissed
+        threshold = self.settings.color_threshold
+        returns_to_background = color_distance(current, background) <= threshold
+        clicked_prompt_leaving = color_distance(self._baseline, clicked) <= threshold
+        return returns_to_background or clicked_prompt_leaving
+
+    def _forget_clicks(self) -> None:
+        self._unconfirmed_click = None
+        self._last_dismissed = None
 
     def _begin_settling(self, now_ms: float, pos: Point, sample: Sampler, events: list[Event], reason: str) -> bool:
         """Take a candidate baseline and enter SETTLING. False if off the fixed target."""

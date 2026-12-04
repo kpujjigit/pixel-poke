@@ -64,12 +64,12 @@ Log lines must adhere to strict tabular column formatting:
 | `TRIGGER ` | INFO | Delta crossed `color_threshold`; persistence timer starts (`CONFIRMING`). |
 | `CLICK   ` | INFO | Click dispatched; cooldown begins. |
 | `DRY-RUN ` | INFO | A click would have been dispatched (`--dry-run`). |
-| `SUPPRESS` | INFO | A pending trigger was cancelled: `reason=flicker`, `moved`, `paused`, `shutdown`, `sample-error`, `cursor-error`, `guard-moved`, or `click-error`. |
+| `SUPPRESS` | INFO | A pending trigger was cancelled: `reason=flicker`, `disappeared`, `moved`, `paused`, `shutdown`, `sample-error`, `cursor-error`, `guard-moved`, or `click-error`. `disappeared` means the change only undid the last click (a baselined prompt went away), so the revealed UI is settled instead of clicked (SPEC §3.3). |
 | `PAUSED  ` | INFO | Engine paused (`--paused`, `start_paused`, or pause signal). |
 | `RESUMED ` | INFO | Engine resumed via pause signal. |
 | `MOVING  ` | DEBUG | Cursor displacement exceeded `move_tolerance_px`. |
 | `ARMING  ` | DEBUG | Cursor came to rest and the idle timer started, or the cursor idles off the fixed target. |
-| `SETTLING` | DEBUG | Idle period (`reason=armed`) or cooldown (`reason=rebaseline`) over; the candidate baseline must hold steady for `persistence_ms`. |
+| `SETTLING` | DEBUG | Idle period (`reason=armed`), cooldown (`reason=rebaseline`), or a suppressed disappearance (`reason=disappeared`) over; the candidate baseline must hold steady for `persistence_ms`. |
 | `COOLDOWN` | DEBUG | Cooldown entered. |
 | `DEBUG   ` | DEBUG | Per-poll telemetry while sampling, and cursor position while paused. |
 | `WARN    ` | WARN | Recoverable problem (e.g. a failed screen sample, missing optional permission, or `sentry_disabled` reporting setup). |
@@ -92,6 +92,17 @@ Log lines must adhere to strict tabular column formatting:
 15:40:13.205 | TRIGGER  | pos=(1420, 880) delta=68.4 threshold=25.0
 15:40:13.655 | CLICK    | pos=(1420, 880) delta=68.4 persistence=450ms -> cooldown=2000ms
 15:40:16.205 | WATCHING | pos=(1420, 880) base=(41, 42, 47)
+```
+
+#### Disappearance Guard
+
+A second prompt arrived inside the cooldown, so it became the baseline. When it times out, the change is the prompt leaving, not a new prompt: it is suppressed and the background is settled again.
+
+```text
+15:40:21.410 | WATCHING | pos=(1420, 880) base=(79, 85, 88)
+15:40:28.010 | TRIGGER  | pos=(1420, 880) delta=70.5 threshold=25.0
+15:40:28.460 | SUPPRESS | pos=(1420, 880) reason=disappeared elapsed_persistence=450ms delta=70.5
+15:40:28.910 | WATCHING | pos=(1420, 880) base=(41, 42, 47)
 ```
 
 #### Dry-Run Execution Mode

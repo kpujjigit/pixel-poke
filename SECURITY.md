@@ -10,7 +10,7 @@ Synthesizing mouse clicks based on real-time screen pixels introduces inherent o
 
 | Threat Category | Primary Risk Mechanism | Severity | Direct Mitigation |
 | :---- | :---- | :---- | :---- |
-| Errant Execution | UI shift under idle cursor causing unwanted click activation | High | Movement cancellation, stable baselines, persistence thresholds, cooldown windows |
+| Errant Execution | UI shift under idle cursor causing unwanted click activation | High | Movement cancellation, stable baselines, disappearance guard, persistence thresholds, cooldown windows |
 | Over-Privilege | Elevated OS accessibility and screen recording misuse | Medium | Principle of least privilege; foreground execution only |
 | Data Leakage | Resident frame buffers capturing tokens, keys, or private text | High | In-memory frame evaluation; strictly zero disk persistence |
 | Telemetry Egress | Error/log reporting sending screen content, identities, or secrets off-device | Medium | Opt-in only; forwards the same non-semantic metrics as the console; privacy-hardened SDK options (§4) |
@@ -21,6 +21,7 @@ To reliably prevent runaway executions and maintain operator control, the system
 
 - **Stationary-only execution:** Clicks are strictly gated to fire only when the cursor has remained stationary for `idle_delay_ms` without drifting past `move_tolerance_px`. Any physical pointer movement by the operator immediately invalidates and resets all pending click triggers.
 - **Stable baselines:** The reference color is accepted only after it holds steady for `persistence_ms`. A transient present at arming or re-baselining time (a toast, a hover effect) would otherwise become the baseline, and its disappearance would read as a persistent change and fire a click on whatever lies underneath.
+- **Disappearance guard:** A change that only undoes the last click (a prompt that became the baseline during the cooldown and has now gone) is never clicked. The guard learns what the background looks like only from a click that was seen to dismiss its prompt, so a click that changed nothing cannot teach it the opposite, and it forgets on any movement, pause, or reset. It errs toward not clicking: a suppressed real prompt is a missed click, never a wrong one.
 - **Persistence & cooldown gates:** Visual state changes under evaluation must hold stable for at least `persistence_ms` before triggering an action. A mandatory post-action `cooldown_ms` window enforces an inert state immediately after click dispatch to prevent looping or accidental chain clicks.
 - **Pre-dispatch guard:** Immediately before a click is dispatched, the runtime re-checks the stop flag, any pending pause request, and the live cursor position against the armed point. A failed check suppresses the click.
 - **Fast operator override:** The application operates strictly as an interactive foreground process. It supports immediate, deterministic termination via standard keyboard interrupts (`Ctrl+C`) and provides a `--paused` initial startup flag allowing runtime verification before active automation is engaged.

@@ -491,3 +491,23 @@ def test_settling_is_debug_only_and_info_output_is_unchanged():
     settle_lines = [line for line in debug.lines if "| SETTLING |" in line]
     assert settle_lines and "reason=armed" in settle_lines[0]
     assert any("state=SETTLING" in line and "sample_delta=" in line for line in debug.lines)
+
+
+def test_disappearance_guard_is_reported_as_a_suppress_line():
+    """Prompt #1 is clicked and dismissed; #2 is clicked; #3 arrives inside the cooldown, so it
+    becomes the baseline. When #3 times out, the change is logged and nothing is clicked."""
+    timeline = [
+        (3_000.0, None, BRIGHT),  # prompt #1 (clicked ~3.45 s)
+        (3_600.0, None, DARK),  # dismissed by the click
+        (7_000.0, None, BRIGHT),  # prompt #2 (clicked ~7.45 s)
+        (7_600.0, None, DARK),  # dismissed
+        (8_500.0, None, BRIGHT),  # prompt #3, inside the cooldown
+        (12_000.0, None, DARK),  # #3 times out
+    ]
+    h = Harness(timeline=timeline)
+    h.run(until_ms=14_000)
+    assert h.tags() == ["READY"] + ["WATCHING", "TRIGGER", "CLICK"] * 2 + ["WATCHING", "TRIGGER", "SUPPRESS", "WATCHING"]
+    suppress = next(line for line in h.lines if "| SUPPRESS |" in line)
+    assert "reason=disappeared" in suppress and "elapsed_persistence=450ms" in suppress
+    assert len(h.adapter.clicks) == 2
+    assert "Total Clicks:     2" in h.output and "Suppressed:       1" in h.output

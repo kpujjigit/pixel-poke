@@ -479,3 +479,151 @@ def test_target_mode_settles_on_the_target_point():
     assert settling.watch_point == target
     d.arm()
     assert {point for _, point in d.samples} == {target}
+
+
+# ---------------------------------------------------------------------- disappearance guard
+# DARK is the background and BRIGHT the prompt. PANEL is other UI that can be revealed.
+PANEL = (90.0, 95.0, 100.0)
+
+
+def watching(e) -> bool:
+    return e.kind is EventKind.STATE and e.state is State.WATCHING
+
+
+def clicks(driver: Driver) -> list:
+    return of_kind(driver.events, EventKind.CLICK)
+
+
+def click_and_dismiss(driver: Driver) -> None:
+    """From WATCHING on DARK: a prompt appears, is clicked, and the click dismisses it."""
+    driver.rgb = BRIGHT
+    driver.run_until(lambda e: e.kind is EventKind.CLICK)
+    driver.rgb = DARK
+    assert driver.run_until(watching).baseline == DARK
+
+
+def test_a_click_seen_to_dismiss_its_prompt_is_remembered(driver: Driver):
+    driver.arm()
+    assert driver.watcher.guard_memory is None
+    click_and_dismiss(driver)
+    assert driver.watcher.guard_memory == (DARK, BRIGHT)
+
+
+def test_prompt_baselined_during_cooldown_is_not_clicked_when_it_leaves(driver: Driver):
+    """Regression for SPEC.md §3.3: a second prompt that arrives inside the cooldown becomes
+    the baseline; when it times out, its disappearance must not click the background."""
+    driver.arm()
+    click_and_dismiss(driver)  # prompt #1: memory trusted
+    driver.rgb = BRIGHT
+    c = driver.run_until(lambda e: e.kind is EventKind.CLICK).now_ms  # prompt #2
+    # #2 is dismissed, then #3 appears inside the cooldown and stays until it times out.
+    driver.rgb = lambda p: BRIGHT if c + 1000 <= driver.now < c + 8000 else DARK
+    assert driver.run_until(watching).baseline == BRIGHT  # #3 became the baseline
+    suppress = driver.run_until(lambda e: e.kind is EventKind.SUPPRESS)
+    assert suppress.reason == "disappeared" and suppress.state is State.SETTLING
+    assert suppress.elapsed_ms == pytest.approx(450.0)  # a full persistence window, like a click
+    resettled = driver.run_until(watching)
+    assert resettled.baseline == DARK and resettled.now_ms - suppress.now_ms == pytest.approx(450.0)
+    assert len(clicks(driver)) == 2
+    # The guard never blocks a real prompt: #4 appears on the background and is clicked.
+    driver.rgb = BRIGHT
+    driver.run_until(lambda e: e.kind is EventKind.CLICK)
+    assert len(clicks(driver)) == 3
+
+
+def test_baselined_prompt_leaving_onto_changed_ui_is_not_clicked(driver: Driver):
+    driver.arm()
+    click_and_dismiss(driver)
+    driver.rgb = BRIGHT
+    c = driver.run_until(lambda e: e.kind is EventKind.CLICK).now_ms
+    # The next prompt is already there at re-baseline; when it goes, different UI is revealed.
+    driver.rgb = lambda p: BRIGHT if driver.now < c + 6000 else PANEL
+    driver.run_until(watching)
+    suppress = driver.run_until(lambda e: e.kind is EventKind.SUPPRESS)
+    assert suppress.reason == "disappeared"
+    assert driver.run_until(watching).baseline == PANEL
+    assert len(clicks(driver)) == 2
+
+
+def test_guard_needs_one_dismissed_click_first(driver: Driver):
+    """Documented gap: without a click seen to dismiss its prompt there is nothing to compare
+    against, so a prompt baselined right after the first click still clicks when it leaves."""
+    driver.arm()
+    driver.rgb = BRIGHT
+    c = driver.run_until(lambda e: e.kind is EventKind.CLICK).now_ms
+    driver.rgb = lambda p: BRIGHT if driver.now < c + 6000 else DARK
+    assert driver.run_until(watching).baseline == BRIGHT
+    assert driver.watcher.guard_memory is None  # the click was not seen to dismiss anything
+    driver.run_until(lambda e: e.kind is EventKind.CLICK)
+    assert of_kind(driver.events, EventKind.SUPPRESS) == []
+
+
+def test_parking_on_an_existing_prompt_does_not_invert_the_guard(driver: Driver):
+    """The mirror image of a real click: the baseline is a prompt, it goes, and the click lands
+    on the background and changes nothing. That must not teach the guard that the background
+    is the prompt, or it would suppress every real prompt that followed."""
+    driver.rgb = BRIGHT  # a prompt is already showing where the cursor is parked
+    assert driver.arm().baseline == BRIGHT
+    driver.rgb = DARK  # it goes away (handled by hand): the unavoidable first-cycle click
+    driver.run_until(lambda e: e.kind is EventKind.CLICK)
+    assert driver.run_until(watching).baseline == DARK
+    assert driver.watcher.guard_memory is None
+    click_and_dismiss(driver)  # the next real prompt is clicked, and now the memory is right
+    assert len(clicks(driver)) == 2
+    assert driver.watcher.guard_memory == (DARK, BRIGHT)
+    assert of_kind(driver.events, EventKind.SUPPRESS) == []
+
+
+def test_guard_memory_is_forgotten_when_the_cursor_moves(driver: Driver):
+    driver.arm()
+    click_and_dismiss(driver)
+    driver.pos = (REST[0] + 40, REST[1])
+    driver.tick()
+    assert driver.watcher.guard_memory is None
+
+
+def test_movement_during_cooldown_discards_the_unconfirmed_click(driver: Driver):
+    driver.arm()
+    driver.rgb = BRIGHT
+    driver.run_until(lambda e: e.kind is EventKind.CLICK)
+    driver.rgb = DARK
+    driver.run_for(600)  # mid-cooldown
+    driver.pos = (REST[0] + 40, REST[1])  # a new spot that happens to look the same
+    assert driver.run_until(watching).baseline == DARK
+    assert driver.watcher.guard_memory is None
+
+
+@pytest.mark.parametrize("how", ["pause", "reset"])
+def test_guard_memory_is_forgotten_on_pause_and_reset(driver: Driver, how: str):
+    driver.arm()
+    click_and_dismiss(driver)
+    if how == "pause":
+        driver.watcher.pause(driver.now, REST)
+        driver.watcher.resume(driver.now, REST)
+    else:
+        driver.watcher.reset(driver.now, REST, "sample-error")
+    assert driver.watcher.guard_memory is None
+
+
+def test_a_dismissing_click_refreshes_the_memory(driver: Driver):
+    driver.arm()
+    click_and_dismiss(driver)
+    driver.rgb = PANEL  # the app changed under the cursor: a real change, clicked
+    driver.run_until(lambda e: e.kind is EventKind.CLICK)
+    driver.rgb = DARK  # ...and dismissed
+    driver.run_until(watching)
+    assert driver.watcher.guard_memory == (DARK, PANEL)
+
+
+def test_movement_during_disappearance_settle_still_disarms(driver: Driver):
+    driver.arm()
+    click_and_dismiss(driver)
+    driver.rgb = BRIGHT
+    c = driver.run_until(lambda e: e.kind is EventKind.CLICK).now_ms
+    driver.rgb = lambda p: BRIGHT if driver.now < c + 6000 else DARK
+    driver.run_until(watching)
+    driver.run_until(lambda e: e.kind is EventKind.SUPPRESS)
+    assert driver.watcher.state is State.SETTLING
+    driver.pos = (REST[0] + 40, REST[1])
+    assert [(e.state, e.reason) for e in driver.tick()] == [(State.MOVING, "moved")]
+    assert driver.watcher.baseline is None and driver.watcher.guard_memory is None

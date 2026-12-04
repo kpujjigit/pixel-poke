@@ -121,7 +121,7 @@
         <label for="s-rounds">Prompts (0 = endless)</label><input id="s-rounds" type="number" step="1" min="0">
         <label for="s-seed">Seed</label><input id="s-seed" type="number" step="1" min="1">
       </div>
-      <p class="hint">Changes apply on Reset. Keep the minimum delay above <code>cooldown_ms + persistence_ms</code> (2.45 s by default): a prompt that appears before pixel-poke has re-settled becomes part of its new baseline and is not clicked.</p>
+      <p class="hint">Changes apply on Reset. Keep the minimum delay above <code>cooldown_ms + persistence_ms</code> (2.45 s by default): a prompt that appears before pixel-poke has re-settled becomes part of its new baseline and is not clicked (its disappearance is not clicked either, once pixel-poke has seen one click dismiss a prompt).</p>
     </div>
     <div>
       <h3>Results</h3>
