@@ -1,0 +1,13 @@
+{
+  "poll_interval_ms": 150,
+  "idle_delay_ms": 1500,
+  "move_tolerance_px": 3,
+  "sample_radius_px": 1,
+  "color_threshold": 25.0,
+  "persistence_ms": 450,
+  "cooldown_ms": 2000,
+  "start_paused": false,
+  "log_level": "INFO",
+  "target_x_px": null,
+  "target_y_px": null
+}

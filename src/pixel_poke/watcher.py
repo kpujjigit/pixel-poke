@@ -1,0 +1,393 @@
+"""Watcher State Machine: pure, deterministic, OS-independent.
+
+No clocks, no I/O, no platform calls. Every input is injected:
+
+* ``now_ms``  - a monotonic timestamp in milliseconds (ARCHITECTURE.md §3)
+* ``pos``     - the current cursor position
+* ``sample``  - a callable returning the averaged RGB of the patch at a point; it is
+                only invoked in states that need pixels, so MOVING/ARMING/COOLDOWN/PAUSED
+                never touch the screen
+
+``step()`` returns a list of ``Event`` objects describing what happened. The caller (CLI)
+decides what to log and performs the side effect for ``EventKind.CLICK``.
+
+Event model: every state change emits exactly one ``STATE`` event. ``TRIGGER``,
+``SUPPRESS``, ``CLICK``, ``SAMPLE`` and ``OFF_TARGET`` events annotate the same tick and
+come before the ``STATE`` event they explain.
+"""
+
+from __future__ import annotations
+
+import math
+from collections.abc import Callable
+from dataclasses import dataclass
+from enum import Enum
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:  # pragma: no cover
+    from pixel_poke.config import Config
+
+Point = tuple[int, int]
+RGB = tuple[float, float, float]
+Sampler = Callable[[Point], RGB]
+
+# Tolerance for comparing tick timestamps against idle/persistence/cooldown durations.
+# Real schedulers wake a millisecond or two late (and float timestamps carry rounding
+# error), so three 150 ms ticks can measure 449.99 ms. Without slack, a 450 ms
+# persistence would randomly need a fourth tick (600 ms). Bounded, so the gates are
+# never shortened by more than this.
+TIMING_SLACK_MS = 2.0
+
+
+class State(str, Enum):
+    MOVING = "MOVING"
+    ARMING = "ARMING"
+    WATCHING = "WATCHING"
+    CONFIRMING = "CONFIRMING"
+    COOLDOWN = "COOLDOWN"
+    PAUSED = "PAUSED"
+
+
+class EventKind(str, Enum):
+    STATE = "state"  # state transition (state=new, prev=old)
+    SAMPLE = "sample"  # per-poll telemetry while sampling (debug)
+    TRIGGER = "trigger"  # delta crossed threshold; persistence timer started
+    SUPPRESS = "suppress"  # a pending trigger was cancelled before firing
+    CLICK = "click"  # persistence satisfied: dispatch one primary click
+    OFF_TARGET = "off_target"  # idle long enough, but not on the fixed target
+
+
+@dataclass(frozen=True)
+class Event:
+    kind: EventKind
+    now_ms: float
+    state: State  # state after this event
+    pos: Point | None  # cursor position at this tick
+    prev: State | None = None
+    watch_point: Point | None = None
+    baseline: RGB | None = None
+    delta: float | None = None
+    elapsed_ms: float | None = None
+    reason: str | None = None
+    cooldown_ms: int | None = None
+    distance_px: float | None = None
+
+
+def color_distance(a: RGB, b: RGB) -> float:
+    """Euclidean distance between two RGB tuples (SPEC.md §3.2)."""
+    return math.dist(a, b)
+
+
+def pixel_distance(a: Point, b: Point) -> float:
+    """Euclidean distance between two screen points."""
+    return math.dist(a, b)
+
+
+@dataclass(frozen=True)
+class WatcherSettings:
+    idle_delay_ms: int
+    move_tolerance_px: int
+    color_threshold: float
+    persistence_ms: int
+    cooldown_ms: int
+    target: Point | None = None
+
+    @classmethod
+    def from_config(cls, config: Config) -> WatcherSettings:
+        return cls(
+            idle_delay_ms=config.idle_delay_ms,
+            move_tolerance_px=config.move_tolerance_px,
+            color_threshold=config.color_threshold,
+            persistence_ms=config.persistence_ms,
+            cooldown_ms=config.cooldown_ms,
+            target=config.target,
+        )
+
+
+class Watcher:
+    """Idle-cursor pixel watcher. See SPEC.md §3.5 for the state table."""
+
+    def __init__(self, settings: WatcherSettings, *, start_paused: bool = False) -> None:
+        self.settings = settings
+        self._state = State.PAUSED if start_paused else State.MOVING
+        self._anchor: Point | None = None  # where the cursor came to rest (or the target once armed)
+        self._idle_since = 0.0  # monotonic ms when the cursor last moved beyond tolerance
+        self._watch_point: Point | None = None  # where the patch is sampled
+        self._baseline: RGB | None = None
+        self._confirm_since = 0.0
+        self._cooldown_until: float | None = None
+        self._off_target_reported = False
+
+    # ------------------------------------------------------------------ queries
+    @property
+    def state(self) -> State:
+        return self._state
+
+    @property
+    def baseline(self) -> RGB | None:
+        return self._baseline
+
+    @property
+    def watch_point(self) -> Point | None:
+        return self._watch_point
+
+    @property
+    def anchor(self) -> Point | None:
+        return self._anchor
+
+    # ------------------------------------------------------------------ inputs
+    def step(self, now_ms: float, pos: Point, sample: Sampler) -> list[Event]:
+        """Advance one poll tick. ``sample`` may raise; state stays consistent if it does."""
+        if self._state is State.PAUSED:
+            return []
+        events: list[Event] = []
+        moved = self._track_motion(now_ms, pos)
+        state = self._state
+        if state is State.COOLDOWN:
+            self._step_cooldown(now_ms, pos, moved, sample, events)
+        elif state in (State.MOVING, State.ARMING):
+            self._step_idle(now_ms, pos, moved, sample, events)
+        elif state is State.WATCHING:
+            self._step_watching(now_ms, pos, moved, sample, events)
+        elif state is State.CONFIRMING:
+            self._step_confirming(now_ms, pos, moved, sample, events)
+        return events
+
+    def pause(self, now_ms: float, pos: Point | None, reason: str = "signal") -> list[Event]:
+        """Enter PAUSED from any state. A pending confirmation is suppressed."""
+        if self._state is State.PAUSED:
+            return []
+        events: list[Event] = []
+        if self._state is State.CONFIRMING:
+            events.append(self._suppress_event(now_ms, pos, State.PAUSED, "paused"))
+        self._disarm()
+        self._anchor = None
+        self._transition(State.PAUSED, now_ms, pos, events, reason=reason)
+        return events
+
+    def resume(self, now_ms: float, pos: Point) -> list[Event]:
+        """Leave PAUSED. Requires a fresh idle period; an unexpired cooldown is honored."""
+        if self._state is not State.PAUSED:
+            return []
+        events: list[Event] = []
+        self._rearm(now_ms, pos, events, reason="resumed")
+        return events
+
+    def reset(self, now_ms: float, pos: Point, reason: str) -> list[Event]:
+        """Abandon the current baseline (e.g. after a failed sample) and re-arm from scratch."""
+        if self._state is State.PAUSED:
+            return []
+        events: list[Event] = []
+        if self._state is State.CONFIRMING:
+            events.append(self._suppress_event(now_ms, pos, State.ARMING, reason))
+        self._disarm()
+        self._rearm(now_ms, pos, events, reason=reason)
+        return events
+
+    def shutdown(self, now_ms: float, pos: Point | None) -> list[Event]:
+        """Final call before exit: suppress any pending confirmation and go inert."""
+        events: list[Event] = []
+        if self._state is State.CONFIRMING:
+            events.append(self._suppress_event(now_ms, pos, State.PAUSED, "shutdown"))
+        self._disarm()
+        self._state = State.PAUSED
+        return events
+
+    # ------------------------------------------------------------------ per-state logic
+    def _step_idle(self, now_ms: float, pos: Point, moved: bool, sample: Sampler, events: list[Event]) -> None:
+        if moved:
+            self._transition(State.MOVING, now_ms, pos, events)
+            return
+        if self._elapsed(self._idle_since, now_ms, self.settings.idle_delay_ms):
+            if self._try_arm(now_ms, pos, sample, events, reason="armed"):
+                return
+        self._transition(State.ARMING, now_ms, pos, events)
+
+    def _step_watching(self, now_ms: float, pos: Point, moved: bool, sample: Sampler, events: list[Event]) -> None:
+        if moved:
+            self._disarm()
+            self._transition(State.MOVING, now_ms, pos, events, reason="moved")
+            return
+        assert self._watch_point is not None and self._baseline is not None
+        delta = color_distance(sample(self._watch_point), self._baseline)
+        events.append(self._event(EventKind.SAMPLE, now_ms, pos, delta=delta, elapsed_ms=0.0))
+        if delta > self.settings.color_threshold:
+            self._confirm_since = now_ms
+            events.append(self._event(EventKind.TRIGGER, now_ms, pos, state=State.CONFIRMING, delta=delta))
+            self._transition(State.CONFIRMING, now_ms, pos, events)
+
+    def _step_confirming(self, now_ms: float, pos: Point, moved: bool, sample: Sampler, events: list[Event]) -> None:
+        elapsed = now_ms - self._confirm_since
+        if moved:
+            events.append(self._suppress_event(now_ms, pos, State.MOVING, "moved"))
+            self._disarm()
+            self._transition(State.MOVING, now_ms, pos, events, reason="moved")
+            return
+        assert self._watch_point is not None and self._baseline is not None
+        delta = color_distance(sample(self._watch_point), self._baseline)
+        events.append(self._event(EventKind.SAMPLE, now_ms, pos, delta=delta, elapsed_ms=elapsed))
+        if delta <= self.settings.color_threshold:
+            # Flicker: the change did not persist. Keep the original baseline.
+            events.append(self._suppress_event(now_ms, pos, State.WATCHING, "flicker", delta=delta))
+            self._transition(State.WATCHING, now_ms, pos, events, watch_point=self._watch_point, reason="flicker")
+            return
+        if elapsed >= self.settings.persistence_ms - TIMING_SLACK_MS:
+            self._cooldown_until = now_ms + self.settings.cooldown_ms
+            events.append(
+                self._event(
+                    EventKind.CLICK,
+                    now_ms,
+                    pos,
+                    state=State.COOLDOWN,
+                    delta=delta,
+                    elapsed_ms=elapsed,
+                    cooldown_ms=self.settings.cooldown_ms,
+                )
+            )
+            self._disarm()
+            self._transition(State.COOLDOWN, now_ms, pos, events, cooldown_ms=self.settings.cooldown_ms)
+
+    def _step_cooldown(self, now_ms: float, pos: Point, moved: bool, sample: Sampler, events: list[Event]) -> None:
+        assert self._cooldown_until is not None
+        if now_ms < self._cooldown_until - TIMING_SLACK_MS:
+            return  # inert: no sampling, no clicks (motion is still tracked)
+        self._cooldown_until = None
+        if moved:
+            self._transition(State.MOVING, now_ms, pos, events, reason="cooldown-expired")
+            return
+        if self._elapsed(self._idle_since, now_ms, self.settings.idle_delay_ms):
+            # Still idle: re-baseline on the post-click UI instead of re-triggering on it.
+            if self._try_arm(now_ms, pos, sample, events, reason="rebaseline"):
+                return
+        self._transition(State.ARMING, now_ms, pos, events, reason="cooldown-expired")
+
+    # ------------------------------------------------------------------ helpers
+    @staticmethod
+    def _elapsed(since_ms: float, now_ms: float, duration_ms: float) -> bool:
+        return now_ms - since_ms >= duration_ms - TIMING_SLACK_MS
+
+    def _track_motion(self, now_ms: float, pos: Point) -> bool:
+        """Update the rest anchor. True if the cursor left tolerance (or on first sight)."""
+        if self._anchor is None or pixel_distance(pos, self._anchor) > self.settings.move_tolerance_px:
+            self._anchor = pos
+            self._idle_since = now_ms
+            self._off_target_reported = False
+            return True
+        return False
+
+    def _try_arm(self, now_ms: float, pos: Point, sample: Sampler, events: list[Event], reason: str) -> bool:
+        """Capture a baseline and enter WATCHING. False if off the fixed target."""
+        target = self.settings.target
+        if target is not None:
+            distance = pixel_distance(pos, target)
+            if distance > self.settings.move_tolerance_px:
+                if not self._off_target_reported:
+                    events.append(
+                        self._event(
+                            EventKind.OFF_TARGET,
+                            now_ms,
+                            pos,
+                            state=State.ARMING,
+                            watch_point=target,
+                            distance_px=distance,
+                        )
+                    )
+                    self._off_target_reported = True
+                return False
+            watch_point = target
+        else:
+            assert self._anchor is not None
+            watch_point = self._anchor
+        baseline = sample(watch_point)  # may raise; nothing has been mutated yet
+        if target is not None:
+            self._anchor = target  # measure further movement from the target itself
+        self._watch_point = watch_point
+        self._baseline = baseline
+        self._transition(State.WATCHING, now_ms, pos, events, watch_point=watch_point, baseline=baseline, reason=reason)
+        return True
+
+    def _rearm(self, now_ms: float, pos: Point, events: list[Event], reason: str) -> None:
+        self._anchor = pos
+        self._idle_since = now_ms
+        self._off_target_reported = False
+        if self._cooldown_until is not None and now_ms < self._cooldown_until - TIMING_SLACK_MS:
+            self._transition(State.COOLDOWN, now_ms, pos, events, reason=reason)
+        else:
+            self._cooldown_until = None
+            self._transition(State.ARMING, now_ms, pos, events, reason=reason)
+
+    def _disarm(self) -> None:
+        self._baseline = None
+        self._watch_point = None
+        self._confirm_since = 0.0
+
+    def _transition(
+        self,
+        new: State,
+        now_ms: float,
+        pos: Point | None,
+        events: list[Event],
+        *,
+        watch_point: Point | None = None,
+        baseline: RGB | None = None,
+        reason: str | None = None,
+        cooldown_ms: int | None = None,
+    ) -> None:
+        prev = self._state
+        if new is prev and baseline is None:
+            return
+        self._state = new
+        events.append(
+            Event(
+                kind=EventKind.STATE,
+                now_ms=now_ms,
+                state=new,
+                pos=pos,
+                prev=prev,
+                watch_point=watch_point,
+                baseline=baseline,
+                reason=reason,
+                cooldown_ms=cooldown_ms,
+            )
+        )
+
+    def _event(
+        self,
+        kind: EventKind,
+        now_ms: float,
+        pos: Point | None,
+        *,
+        state: State | None = None,
+        watch_point: Point | None = None,
+        delta: float | None = None,
+        elapsed_ms: float | None = None,
+        cooldown_ms: int | None = None,
+        distance_px: float | None = None,
+    ) -> Event:
+        return Event(
+            kind=kind,
+            now_ms=now_ms,
+            state=state or self._state,
+            pos=pos,
+            prev=self._state,
+            watch_point=watch_point or self._watch_point,
+            delta=delta,
+            elapsed_ms=elapsed_ms,
+            cooldown_ms=cooldown_ms,
+            distance_px=distance_px,
+        )
+
+    def _suppress_event(
+        self, now_ms: float, pos: Point | None, new_state: State, reason: str, *, delta: float | None = None
+    ) -> Event:
+        return Event(
+            kind=EventKind.SUPPRESS,
+            now_ms=now_ms,
+            state=new_state,
+            pos=pos,
+            prev=self._state,
+            watch_point=self._watch_point,
+            delta=delta,
+            elapsed_ms=now_ms - self._confirm_since,
+            reason=reason,
+        )

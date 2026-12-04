@@ -1,0 +1,37 @@
+# --- Python / tooling ---
+.venv/
+venv/
+__pycache__/
+*.py[cod]
+*.egg-info/
+build/
+dist/
+.pytest_cache/
+.coverage
+htmlcov/
+
+# --- Local configuration (SECURITY.md §3) ---
+config.local.json
+*.local.json
+
+# --- Logs & runtime dumps ---
+logs/
+*.log
+
+# --- Screenshots / frame captures: never commit (SECURITY.md §3) ---
+screenshots/
+*.png
+*.jpg
+*.jpeg
+*.bmp
+*.gif
+*.tif
+*.tiff
+*.heic
+*.webp
+
+# --- OS / editor noise ---
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/

@@ -1,0 +1,39 @@
+[build-system]
+requires = ["setuptools==84.2.1"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "pixel-poke"
+version = "0.1.0"
+description = "Idle-cursor pixel watcher that fires one primary click when the UI under a stationary cursor changes persistently."
+readme = "README.md"
+requires-python = ">=3.11"
+classifiers = [
+    # Blocks accidental uploads to PyPI (SPEC.md §2: no public distribution).
+    "Private :: Do Not Upload",
+    "Operating System :: MacOS",
+    "Operating System :: Microsoft :: Windows",
+    "Programming Language :: Python :: 3.11",
+]
+# Exact pins per SECURITY.md §3. requirements.lock pins the transitive tree with hashes.
+# pynput is limited to the two supported desktops: on Linux it would pull in evdev,
+# a C extension that is not needed to run the (mock-adapter) test suite.
+dependencies = [
+    "mss==10.2.0",
+    "pynput==1.8.2; sys_platform == 'darwin' or sys_platform == 'win32'",
+]
+
+[project.optional-dependencies]
+dev = [
+    "pytest==9.2.0",
+]
+
+[project.scripts]
+pixel-poke = "pixel_poke.cli:main"
+
+[tool.setuptools.packages.find]
+where = ["src"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]
+addopts = "-ra --strict-markers"
