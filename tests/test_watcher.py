@@ -146,10 +146,13 @@ def test_persistent_change_fires_exactly_once_then_cooldown_then_rebaseline(driv
     assert click.watch_point == REST
     assert driver.watcher.state is State.COOLDOWN
 
-    # Inert for the whole cooldown: no samples, no clicks, even though the UI stays changed.
+    # Inert for the whole cooldown: no clicks, even though the UI stays changed. The screen is
+    # read only within persistence_ms of the click, to see whether the click dismissed its
+    # prompt (here it did not), and never after that.
     samples_before = len(driver.samples)
     driver.run_for(2000 - driver.poll_ms)
-    assert len(driver.samples) == samples_before
+    cooldown_samples = [t for t, _ in driver.samples[samples_before:]]
+    assert [t - click.now_ms for t in cooldown_samples] == [150.0, 300.0, 450.0]
     assert len(of_kind(driver.events, EventKind.CLICK)) == 1
     assert driver.watcher.state is State.COOLDOWN
 
@@ -204,12 +207,13 @@ def test_scheduler_jitter_does_not_add_a_tick():
 def test_cooldown_ignores_wild_ui_changes(driver: Driver):
     driver.arm()
     driver.rgb = BRIGHT
-    driver.run_until(lambda e: e.kind is EventKind.CLICK)
+    click = driver.run_until(lambda e: e.kind is EventKind.CLICK)
     samples_before = len(driver.samples)
     for i in range(12):  # 1.8 s inside the 2 s cooldown
         driver.rgb = (float(i * 20), 0.0, 255.0 - i * 20)
         driver.tick()
-    assert len(driver.samples) == samples_before
+    late = [t for t, _ in driver.samples[samples_before:] if t - click.now_ms > 450 + TIMING_SLACK_MS]
+    assert late == []  # only the dismissal check reads the screen
     assert len(of_kind(driver.events, EventKind.CLICK)) == 1
 
 
@@ -582,13 +586,13 @@ def test_guard_memory_is_forgotten_when_the_cursor_moves(driver: Driver):
     assert driver.watcher.guard_memory is None
 
 
-def test_movement_during_cooldown_discards_the_unconfirmed_click(driver: Driver):
+def test_movement_right_after_a_click_discards_it(driver: Driver):
     driver.arm()
     driver.rgb = BRIGHT
     driver.run_until(lambda e: e.kind is EventKind.CLICK)
-    driver.rgb = DARK
-    driver.run_for(600)  # mid-cooldown
-    driver.pos = (REST[0] + 40, REST[1])  # a new spot that happens to look the same
+    driver.pos = (REST[0] + 40, REST[1])  # moved before the click could be checked
+    driver.tick()
+    driver.rgb = DARK  # the new spot happens to look like the old background
     assert driver.run_until(watching).baseline == DARK
     assert driver.watcher.guard_memory is None
 
@@ -627,3 +631,79 @@ def test_movement_during_disappearance_settle_still_disarms(driver: Driver):
     driver.pos = (REST[0] + 40, REST[1])
     assert [(e.state, e.reason) for e in driver.tick()] == [(State.MOVING, "moved")]
     assert driver.watcher.baseline is None and driver.watcher.guard_memory is None
+
+
+def test_prompt_inside_the_first_cooldown_is_guarded(driver: Driver):
+    """Regression (practice seeds 5 and 7): the first click dismissed its prompt, but the next
+    prompt arrived inside that same cooldown, so no clean re-baseline ever happened. The
+    dismissal was still seen right after the click, so the guard is already active."""
+    driver.arm()
+    driver.rgb = BRIGHT
+    c = driver.run_until(lambda e: e.kind is EventKind.CLICK).now_ms
+    driver.rgb = lambda p: BRIGHT if driver.now < c + 100 or c + 800 <= driver.now < c + 7000 else DARK
+    assert driver.run_until(watching).baseline == BRIGHT  # prompt #2 became the baseline
+    assert driver.watcher.guard_memory == (DARK, BRIGHT)
+    suppress = driver.run_until(lambda e: e.kind is EventKind.SUPPRESS)
+    assert suppress.reason == "disappeared"
+    assert driver.run_until(watching).baseline == DARK
+    assert len(clicks(driver)) == 1
+
+
+def test_errant_click_followed_by_a_prompt_in_its_cooldown_does_not_invert_the_guard(driver: Driver):
+    """Regression (practice seeds 5 and 7): a click on the background after a prompt left, then
+    the next prompt landing in that click's cooldown. Its post-cooldown baseline matches the
+    pre-click color, but the click dismissed nothing, so nothing may be learned from it. If it
+    were, the guard would hold background and prompt swapped and suppress real prompts."""
+    driver.rgb = BRIGHT  # a prompt is already showing where the cursor is parked
+    driver.arm()
+    driver.rgb = DARK  # it is handled by hand
+    c = driver.run_until(lambda e: e.kind is EventKind.CLICK).now_ms  # the unguarded first click
+    driver.rgb = lambda p: BRIGHT if c + 800 <= driver.now < c + 7000 else DARK  # next prompt, in the cooldown
+    assert driver.run_until(watching).baseline == BRIGHT
+    assert driver.watcher.guard_memory is None
+    driver.run_until(lambda e: e.kind is EventKind.CLICK)  # its departure: still unguarded
+    assert driver.run_until(watching).baseline == DARK
+    assert driver.watcher.guard_memory is None
+    driver.rgb = BRIGHT  # a real prompt on the background
+    driver.run_until(lambda e: e.kind is EventKind.CLICK)
+    assert of_kind(driver.events, EventKind.SUPPRESS) == []
+
+
+def test_late_dismissal_teaches_nothing(driver: Driver):
+    driver.arm()
+    driver.rgb = BRIGHT
+    c = driver.run_until(lambda e: e.kind is EventKind.CLICK).now_ms
+    driver.rgb = lambda p: BRIGHT if driver.now < c + 1000 else DARK  # gone, but not because of the click
+    assert driver.run_until(watching).baseline == DARK
+    assert driver.watcher.guard_memory is None
+
+
+def test_dismissal_check_samples_the_clicked_point_and_never_clicks(driver: Driver):
+    driver.arm()
+    driver.rgb = BRIGHT
+    c = driver.run_until(lambda e: e.kind is EventKind.CLICK).now_ms
+    driver.rgb = DARK
+    checks = [e for e in driver.run_for(1_900) if e.kind is EventKind.SAMPLE]
+    assert [(e.now_ms - c, e.state, e.watch_point) for e in checks] == [(150.0, State.COOLDOWN, REST)]
+    assert checks[0].delta == 0.0  # distance to the pre-click background
+    assert len(clicks(driver)) == 1
+
+
+def test_sample_failure_during_dismissal_check_keeps_the_cooldown_and_learns_nothing(driver: Driver):
+    driver.arm()
+    driver.rgb = BRIGHT
+    c = driver.run_until(lambda e: e.kind is EventKind.CLICK).now_ms
+
+    def broken(_point):
+        raise OSError("capture failed")
+
+    with pytest.raises(OSError):
+        driver.watcher.step(c + 150, REST, broken)
+    assert driver.watcher.state is State.COOLDOWN  # nothing half-applied
+    assert driver.watcher.reset(c + 150, REST, "sample-error") == []  # still inside the cooldown
+    assert driver.watcher.state is State.COOLDOWN and driver.watcher.guard_memory is None
+    driver.now = c + 300
+    driver.rgb = DARK
+    assert driver.run_until(watching).now_ms >= c + 2000  # the cooldown was not shortened
+    assert driver.watcher.guard_memory is None
+    assert len(clicks(driver)) == 1

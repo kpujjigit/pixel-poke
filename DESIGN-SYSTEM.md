@@ -70,7 +70,7 @@ Log lines must adhere to strict tabular column formatting:
 | `MOVING  ` | DEBUG | Cursor displacement exceeded `move_tolerance_px`. |
 | `ARMING  ` | DEBUG | Cursor came to rest and the idle timer started, or the cursor idles off the fixed target. |
 | `SETTLING` | DEBUG | Idle period (`reason=armed`), cooldown (`reason=rebaseline`), or a suppressed disappearance (`reason=disappeared`) over; the candidate baseline must hold steady for `persistence_ms`. |
-| `COOLDOWN` | DEBUG | Cooldown entered. |
+| `COOLDOWN` | DEBUG | Cooldown entered. During its first `persistence_ms`, `DEBUG state=COOLDOWN` lines show the dismissal check: `sample_delta` is the distance to the pre-click background (SPEC §3.3). |
 | `DEBUG   ` | DEBUG | Per-poll telemetry while sampling, and cursor position while paused. |
 | `WARN    ` | WARN | Recoverable problem (e.g. a failed screen sample, missing optional permission, or `sentry_disabled` reporting setup). |
 | `ERROR   ` | ERROR | Fatal problem; the process exits. |

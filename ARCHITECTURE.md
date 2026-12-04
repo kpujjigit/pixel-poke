@@ -32,9 +32,9 @@ The application is structured as a single-process local daemon and CLI utility s
 #### 1.3 Watcher State Machine
 
 - Encapsulates the complete detection and decision lifecycle: `MOVING`, `ARMING`, `SETTLING`, `WATCHING`, `CONFIRMING`, `COOLDOWN`, and `PAUSED`.
-- Consumes discrete time deltas and telemetry payloads (`current_time`, `cursor_pos`, `sampled_rgb`). Sampling is injected as a callable, so the screen is read only in states that need it (`SETTLING`, `WATCHING`, `CONFIRMING`).
+- Consumes discrete time deltas and telemetry payloads (`current_time`, `cursor_pos`, `sampled_rgb`). Sampling is injected as a callable, so the screen is read only in states that need it (`SETTLING`, `WATCHING`, `CONFIRMING`, and the first `persistence_ms` of `COOLDOWN` for the dismissal check).
 - **Stable baselines:** a baseline is never a single sample. `SETTLING` accepts it only after the patch holds within `color_threshold` of a candidate for `persistence_ms`, the same rule that rejects flicker as a trigger, so a transient on screen at arming or re-baselining time is never baked in.
-- **Disappearance guard:** the watcher remembers the background and the clicked color of the last click that was seen to dismiss its prompt (the post-cooldown baseline matched the pre-click one). A persistent change that returns to that background, or leaves a baseline that looks like the clicked prompt, is suppressed (`reason=disappeared`) and re-settled instead of clicked. The memory is per watch point and is dropped on movement, pause, and reset.
+- **Disappearance guard:** the watcher remembers the background and the clicked color of the last click that was seen to dismiss its prompt (the patch returned to the pre-click color within `persistence_ms` of the click, read during the start of `COOLDOWN`). A persistent change that returns to that background, or leaves a baseline that looks like the clicked prompt, is suppressed (`reason=disappeared`) and re-settled instead of clicked. The memory is per watch point and is dropped on movement, pause, and reset.
 - Contains no network, file, or platform system calls, enabling pure automated unit test coverage.
 
 #### 1.4 CLI Entrypoint

@@ -5,8 +5,9 @@ No clocks, no I/O, no platform calls. Every input is injected:
 * ``now_ms``  - a monotonic timestamp in milliseconds (ARCHITECTURE.md §3)
 * ``pos``     - the current cursor position
 * ``sample``  - a callable returning the averaged RGB of the patch at a point; it is
-                only invoked in states that need pixels, so MOVING/ARMING/COOLDOWN/PAUSED
-                never touch the screen
+                only invoked in states that need pixels, so MOVING/ARMING/PAUSED never
+                touch the screen, and COOLDOWN only during its first ``persistence_ms``
+                (the dismissal check below)
 
 Stable baselines: a baseline is never a single sample. Once the cursor has idled (or a
 cooldown expires), the watcher enters SETTLING and accepts a baseline only after the patch
@@ -16,13 +17,17 @@ which would otherwise turn its disappearance into a "persistent change" and an e
 
 Disappearance guard: a change that undoes the last click is never clicked. After a click the
 watcher remembers the pre-click baseline (the background) and the color it clicked (the
-prompt), but only trusts that memory once the first baseline settled after the cooldown
-matches the background again, i.e. the click was seen to dismiss what it clicked. From then
-on, a persistent change is suppressed (``reason=disappeared``) and re-settled when it returns
-the patch to the background, or when the baseline it leaves looks like the clicked prompt.
-That is a prompt that appeared during the cooldown or the settle window, became the
-baseline, and has now gone. The memory is dropped whenever the cursor moves, or the watcher
-pauses or resets, since it describes one watch point.
+prompt), but only trusts that memory if the patch returns to the background within
+``persistence_ms`` of the click, i.e. the click was seen to dismiss what it clicked. That is
+cause and effect: a click on a prompt makes it vanish at once, while a click on a background
+whose prompt had already gone changes nothing. (Waiting for the post-cooldown baseline
+instead is fooled when the next prompt lands in the cooldown: it matches the pre-click color
+of such an errant click and would teach the guard the opposite.) With a trusted memory, a
+persistent change is suppressed (``reason=disappeared``) and re-settled when it returns the
+patch to the background, or when the baseline it leaves looks like the clicked prompt. That
+is a prompt that appeared during the cooldown or the settle window, became the baseline, and
+has now gone. The memory is dropped whenever the cursor moves, or the watcher pauses or
+resets, since it describes one watch point.
 
 ``step()`` returns a list of ``Event`` objects describing what happened. The caller (CLI)
 decides what to log and performs the side effect for ``EventKind.CLICK``.
@@ -137,8 +142,10 @@ class Watcher:
         self._cooldown_until: float | None = None
         self._off_target_reported = False
         # Disappearance guard: (background, clicked color) from the last click, unconfirmed
-        # until the post-cooldown baseline matches the background; then it is trusted.
+        # until the patch is back on the background within persistence_ms of the click.
         self._unconfirmed_click: tuple[RGB, RGB] | None = None
+        self._clicked_at = 0.0
+        self._clicked_point: Point | None = None
         self._last_dismissed: tuple[RGB, RGB] | None = None
 
     # ------------------------------------------------------------------ queries
@@ -253,7 +260,6 @@ class Watcher:
         elapsed = now_ms - self._settle_since
         events.append(self._event(EventKind.SAMPLE, now_ms, pos, delta=delta, elapsed_ms=elapsed))
         if elapsed >= self.settings.persistence_ms - TIMING_SLACK_MS:
-            self._confirm_last_click(current)
             self._baseline = current
             self._candidate = None
             self._transition(
@@ -302,6 +308,8 @@ class Watcher:
             return
         # Persistent change: record what was clicked on what, for the disappearance guard.
         self._unconfirmed_click = (self._baseline, current)
+        self._clicked_at = now_ms
+        self._clicked_point = self._watch_point
         self._cooldown_until = now_ms + self.settings.cooldown_ms
         events.append(
             self._event(
@@ -320,8 +328,10 @@ class Watcher:
     def _step_cooldown(self, now_ms: float, pos: Point, moved: bool, sample: Sampler, events: list[Event]) -> None:
         assert self._cooldown_until is not None
         if now_ms < self._cooldown_until - TIMING_SLACK_MS:
-            return  # inert: no sampling, no clicks (motion is still tracked)
+            self._check_dismissal(now_ms, pos, sample, events)  # never clicks
+            return  # inert otherwise: no clicks (motion is still tracked)
         self._cooldown_until = None
+        self._unconfirmed_click = None
         if moved:
             self._transition(State.MOVING, now_ms, pos, events, reason="cooldown-expired")
             return
@@ -346,16 +356,25 @@ class Watcher:
             return True
         return False
 
-    def _confirm_last_click(self, settled: RGB) -> None:
-        """First baseline after a click: trust the click's memory only if it dismissed its prompt."""
+    def _check_dismissal(self, now_ms: float, pos: Point, sample: Sampler, events: list[Event]) -> None:
+        """Right after a click: trust its memory once the patch is back on the background."""
         if self._unconfirmed_click is None:
             return
+        elapsed = now_ms - self._clicked_at
+        if elapsed > self.settings.persistence_ms + TIMING_SLACK_MS:
+            # Not dismissed in time (an errant click, a slow app, or changed UI): learn
+            # nothing, and keep any earlier trusted memory.
+            self._unconfirmed_click = None
+            return
+        assert self._clicked_point is not None
         background, clicked = self._unconfirmed_click
-        self._unconfirmed_click = None
-        if color_distance(settled, background) <= self.settings.color_threshold:
+        delta = color_distance(sample(self._clicked_point), background)  # may raise; nothing mutated
+        events.append(
+            self._event(EventKind.SAMPLE, now_ms, pos, watch_point=self._clicked_point, delta=delta, elapsed_ms=elapsed)
+        )
+        if delta <= self.settings.color_threshold:
             self._last_dismissed = (background, clicked)
-        # Otherwise the clicked color (or something new) is still there: ambiguous, so learn
-        # nothing and keep any earlier trusted memory.
+            self._unconfirmed_click = None
 
     def _is_disappearance(self, current: RGB) -> bool:
         """True if this persistent change undoes the last trusted click instead of being a new prompt."""
@@ -370,6 +389,7 @@ class Watcher:
 
     def _forget_clicks(self) -> None:
         self._unconfirmed_click = None
+        self._clicked_point = None
         self._last_dismissed = None
 
     def _begin_settling(self, now_ms: float, pos: Point, sample: Sampler, events: list[Event], reason: str) -> bool:
