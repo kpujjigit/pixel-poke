@@ -22,6 +22,7 @@ config.local.json
 # --- Logs & runtime dumps ---
 logs/
 *.log
+practice/out/
 
 # --- Screenshots / frame captures: never commit (SECURITY.md §3) ---
 screenshots/

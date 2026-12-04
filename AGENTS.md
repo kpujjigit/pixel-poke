@@ -31,6 +31,7 @@ python3.11 -m venv .venv                      # Python 3.11+ required
 .venv/bin/pip install -e ".[dev]"             # pinned deps from pyproject.toml
 .venv/bin/pytest                              # full suite; runs headless with the mock adapter
 .venv/bin/python -m pixel_poke --paused --dry-run --debug
+.venv/bin/python practice/headless_run.py --seed 7  # real CLI vs practice/target.html (needs Node + Playwright)
 ```
 
 `tests/test_docs_consistency.py` fails if config keys or CLI flags drift between `SPEC.md`, `DESIGN-SYSTEM.md`, `config.example.json`, and the code, so it enforces the "update docs with behavior changes" rule.

@@ -138,6 +138,13 @@ def test_env_example_has_every_key_and_no_values():
     assert {"SENTRY_AUTH_TOKEN", "SENTRY_ORG", "SENTRY_PROJECT"} <= set(keys)
 
 
+def test_practice_target_is_self_contained():
+    page = (REPO / "practice" / "target.html").read_text(encoding="utf-8")
+    assert "default-src 'none'" in page  # CSP: no network, no external resources
+    assert not re.search(r"https?://", page)
+    assert "localStorage" not in page and "fetch(" not in page
+
+
 def test_example_config_has_no_paths_or_identities():
     text = (REPO / "config.example.json").read_text(encoding="utf-8")
     assert "/" not in text and "\\" not in text and "@" not in text

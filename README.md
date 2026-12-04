@@ -42,6 +42,19 @@ Resume from paused with the pause signal (below), park the cursor on the target,
 pixel-poke            # or: python -m pixel_poke
 ```
 
+## Practice target
+
+[`practice/target.html`](practice/target.html) is an offline stand-in for an *Allow* prompt, for rehearsing before you point `pixel-poke` at the real thing. It is one self-contained file with no network access and no storage.
+
+1. Open it in a browser and park the cursor in the dashed ring.
+2. Press `Space` to start, then run `pixel-poke --dry-run` (or live) and leave the mouse alone.
+3. A generic *Allow tool call?* dialog fades in after a random delay, with its **Allow** button centered on the ring. Between prompts, **decoys** appear that must not be clicked: flickers shorter than `persistence_ms`, and subtle shifts below `color_threshold`.
+4. The sidebar scores every click: clicked, missed, false clicks (with the likely cause), and median latency, then gives a PASS/FAIL verdict. **Copy log as JSON** exports the session.
+
+URL parameters preset a reproducible session, e.g. `target.html?seed=7&rounds=10&min=3&max=8&flicker=50&shift=30&fade=150&timeout=15`. A dry run never clicks, so its prompts time out as "missed"; read its `DRY-RUN [WOULD CLICK]` lines instead.
+
+**Headless (development):** `python practice/headless_run.py --seed 7 -- [pixel-poke flags]` runs the real CLI against the page in headless Chromium. A browser-backed adapter replaces the OS screen and mouse. It needs Node.js with Playwright, and results go to `practice/out/` (git-ignored).
+
 ## CLI
 
 | Flag | Effect |
@@ -133,6 +146,7 @@ pytest                 # deterministic and headless (mock adapter, injected cloc
 - `tests/test_e2e_signals.py`: real child process + real `SIGINT` / `SIGTERM` / `SIGUSR1` (POSIX).
 - `tests/test_telemetry.py`: Sentry opt-in resolution (`.env` vs environment), privacy options, log forwarding, and issue capture, all through an in-memory transport (nothing is sent).
 - `tests/test_docs_consistency.py`: fails if config keys or CLI flags drift between `SPEC.md`, `DESIGN-SYSTEM.md`, `config.example.json`, and the code.
+- `practice/headless_run.py`: the real CLI against the practice target in headless Chromium (see [Practice target](#practice-target)).
 - `tests/test_platform_live.py`: opt-in (`PIXEL_POKE_LIVE_OS=1`) read-only checks of the real adapters. On Windows: DPI awareness, cursor read, patch capture. On macOS: the permission preflight APIs (queried without prompting), cursor read, display enumeration. They never click.
 
 CI (`.github/workflows/ci.yml`) runs the suite on Linux, macOS and Windows with Python 3.11 and 3.13. It installs from the hashed lockfile and sets `PIXEL_POKE_LIVE_OS=1`. Its actions are pinned to commit SHAs.

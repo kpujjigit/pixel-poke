@@ -1,0 +1,400 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta http-equiv="Content-Security-Policy" content="default-src 'none'; style-src 'unsafe-inline'; script-src 'unsafe-inline'">
+<title>pixel-poke practice target</title>
+<style>
+  :root {
+    --bg: #eef0f3; --panel: #ffffff; --ink: #1d2433; --muted: #5b6475; --line: #d9dde4;
+    --primary: #2563eb; --primary-hover: #1d4ed8; --ok: #15803d; --bad: #b91c1c; --warn: #a16207;
+    --toast: #111827; --shadow: 0 18px 48px rgba(17, 24, 39, .18), 0 2px 6px rgba(17, 24, 39, .08);
+    --mono: ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+  }
+  @media (prefers-color-scheme: dark) {
+    :root {
+      --bg: #15181e; --panel: #1f242d; --ink: #e6e9ef; --muted: #9aa3b2; --line: #333a46;
+      --ok: #4ade80; --bad: #f87171; --warn: #facc15; --toast: #f3f4f6;
+      --shadow: 0 18px 48px rgba(0, 0, 0, .5), 0 2px 6px rgba(0, 0, 0, .3);
+    }
+  }
+  * { box-sizing: border-box; }
+  html, body { margin: 0; height: 100%; }
+  body {
+    font: 14px/1.45 system-ui, -apple-system, "Segoe UI", Roboto, sans-serif; color: var(--ink); background: var(--bg);
+    display: grid; grid-template-rows: auto 1fr; min-height: 100vh;
+  }
+  header { padding: 14px 20px; border-bottom: 1px solid var(--line); display: flex; gap: 18px; align-items: baseline; flex-wrap: wrap; }
+  header h1 { font-size: 16px; margin: 0; letter-spacing: -.01em; }
+  header p { margin: 0; color: var(--muted); }
+  kbd { font: 12px var(--mono); border: 1px solid var(--line); border-bottom-width: 2px; border-radius: 4px; padding: 0 5px; background: var(--panel); }
+  main { display: grid; grid-template-columns: minmax(520px, 1fr) 340px; min-height: 0; }
+
+  /* ---- stage: everything near the target stays static except the prompt and the decoys ---- */
+  #stage { position: relative; overflow: hidden; min-height: 560px; }
+  #status { position: absolute; top: 16px; left: 20px; right: 20px; color: var(--muted); font-size: 13px; }
+  #status b { color: var(--ink); }
+  .ring {
+    position: absolute; width: 44px; height: 44px; border-radius: 50%; border: 2px dashed var(--muted);
+    transform: translate(-50%, -50%); opacity: .55; pointer-events: none;
+  }
+  #stage.prompting .ring-label { visibility: hidden; }
+  .ring-label { position: absolute; transform: translate(-50%, 30px); color: var(--muted); font-size: 12px; white-space: nowrap; pointer-events: none; }
+  .dialog {
+    position: absolute; width: 380px; padding: 20px 20px 16px; border-radius: 14px; background: var(--panel);
+    box-shadow: var(--shadow); border: 1px solid var(--line); opacity: 0; transform: scale(.98);
+    pointer-events: none; z-index: 3; transition-property: opacity, transform; transition-timing-function: ease-out;
+  }
+  .dialog.show { opacity: 1; transform: none; pointer-events: auto; }
+  .dialog h2 { margin: 0 0 6px; font-size: 16px; }
+  .dialog p { margin: 0 0 18px; color: var(--muted); }
+  .dialog code { font: 12.5px var(--mono); background: var(--bg); padding: 1px 5px; border-radius: 4px; color: var(--ink); }
+  .actions { display: flex; justify-content: flex-end; gap: 10px; }
+  .actions button { font: 600 14px system-ui, sans-serif; border-radius: 8px; padding: 9px 18px; cursor: pointer; }
+  .deny { background: transparent; color: var(--ink); border: 1px solid var(--line); }
+  .allow { background: var(--primary); color: #fff; border: 1px solid var(--primary); min-width: 96px; }
+  .allow:hover { background: var(--primary-hover); }
+  .decoy { position: absolute; transform: translate(-50%, -50%); pointer-events: none; display: none; z-index: 2; }
+  .decoy.on { display: block; }
+  #flicker { background: var(--toast); color: var(--bg); padding: 10px 18px; border-radius: 999px; font-weight: 600; white-space: nowrap; }
+  #shift { width: 260px; height: 140px; border-radius: 12px; background: rgba(127, 127, 127, .09); }
+
+  /* ---- sidebar ---- */
+  aside { border-left: 1px solid var(--line); background: var(--panel); padding: 16px; overflow: auto; display: flex; flex-direction: column; gap: 14px; }
+  aside h3 { margin: 0 0 8px; font-size: 12px; text-transform: uppercase; letter-spacing: .06em; color: var(--muted); }
+  .row { display: flex; gap: 8px; }
+  .row button { flex: 1; font: 600 13px system-ui, sans-serif; padding: 8px 10px; border-radius: 8px; border: 1px solid var(--line); background: var(--bg); color: var(--ink); cursor: pointer; }
+  .row button.primary { background: var(--primary); border-color: var(--primary); color: #fff; }
+  .settings { display: grid; grid-template-columns: 1fr 86px; gap: 6px 10px; align-items: center; font-size: 13px; }
+  .settings input { width: 100%; font: 13px var(--mono); padding: 4px 6px; border: 1px solid var(--line); border-radius: 6px; background: var(--bg); color: var(--ink); }
+  .stats { display: grid; grid-template-columns: repeat(3, 1fr); gap: 8px; }
+  .stat { border: 1px solid var(--line); border-radius: 10px; padding: 8px 10px; }
+  .stat .v { font: 600 20px var(--mono); }
+  .stat .k { font-size: 11.5px; color: var(--muted); }
+  .stat.good .v { color: var(--ok); } .stat.bad .v { color: var(--bad); }
+  #verdict { border-radius: 10px; padding: 10px 12px; font-weight: 600; border: 1px solid var(--line); }
+  #verdict.pass { color: var(--ok); border-color: currentColor; }
+  #verdict.fail { color: var(--bad); border-color: currentColor; }
+  #log { font: 12px/1.5 var(--mono); margin: 0; padding: 0; list-style: none; max-height: 320px; overflow: auto; border-top: 1px solid var(--line); }
+  #log li { padding: 3px 0; border-bottom: 1px dashed var(--line); display: grid; grid-template-columns: 58px 1fr; gap: 6px; }
+  #log .t { color: var(--muted); }
+  #log .hit { color: var(--ok); } #log .bad { color: var(--bad); } #log .decoy-ev { color: var(--warn); }
+  .hint { color: var(--muted); font-size: 12px; margin: 0; }
+</style>
+</head>
+<body>
+<header>
+  <h1>pixel-poke practice target</h1>
+  <p>Park the cursor in the dashed ring, press <kbd>Space</kbd> to start, then run <code>pixel-poke --dry-run</code> (or live). Keep your hands off the mouse. <kbd>R</kbd> resets.</p>
+</header>
+<main>
+  <section id="stage" aria-label="practice stage">
+    <div id="status">Idle. Press <b>Space</b> to start.</div>
+    <div class="ring" id="ring"></div>
+    <div class="ring-label" id="ring-label">park cursor here</div>
+    <div class="decoy" id="shift"></div>
+    <div class="decoy" id="flicker">Saved</div>
+    <div class="dialog" id="dialog" role="dialog" aria-modal="false" aria-labelledby="dialog-title">
+      <h2 id="dialog-title">Allow tool call?</h2>
+      <p><code>practice-server</code> wants to run <code>fetch_report</code> (request <span id="req">#1</span>).</p>
+      <div class="actions">
+        <button class="deny" id="deny" tabindex="-1">Deny</button>
+        <button class="allow" id="allow" tabindex="-1">Allow</button>
+      </div>
+    </div>
+  </section>
+  <aside>
+    <div class="row">
+      <button class="primary" id="toggle">Start (Space)</button>
+      <button id="reset">Reset (R)</button>
+    </div>
+    <div>
+      <h3>Session</h3>
+      <div class="settings">
+        <label for="s-min">Delay min (s)</label><input id="s-min" type="number" step="0.5" min="0.5">
+        <label for="s-max">Delay max (s)</label><input id="s-max" type="number" step="0.5" min="0.5">
+        <label for="s-flicker">Flicker chance (%)</label><input id="s-flicker" type="number" step="5" min="0" max="100">
+        <label for="s-shift">Subtle-change chance (%)</label><input id="s-shift" type="number" step="5" min="0" max="100">
+        <label for="s-fade">Prompt fade-in (ms)</label><input id="s-fade" type="number" step="10" min="0">
+        <label for="s-timeout">Prompt timeout (s)</label><input id="s-timeout" type="number" step="1" min="1">
+        <label for="s-rounds">Prompts (0 = endless)</label><input id="s-rounds" type="number" step="1" min="0">
+        <label for="s-seed">Seed</label><input id="s-seed" type="number" step="1" min="1">
+      </div>
+      <p class="hint">Changes apply on Reset. Keep the minimum delay above <code>cooldown_ms</code> (2 s by default): a prompt that is already showing when the cooldown ends becomes the new baseline and is not clicked.</p>
+    </div>
+    <div>
+      <h3>Results</h3>
+      <div class="stats">
+        <div class="stat" id="st-prompts"><div class="v">0</div><div class="k">prompts</div></div>
+        <div class="stat good" id="st-hits"><div class="v">0</div><div class="k">clicked</div></div>
+        <div class="stat" id="st-misses"><div class="v">0</div><div class="k">missed</div></div>
+        <div class="stat" id="st-false"><div class="v">0</div><div class="k">false clicks</div></div>
+        <div class="stat" id="st-decoys"><div class="v">0</div><div class="k">decoys</div></div>
+        <div class="stat" id="st-latency"><div class="v">-</div><div class="k">median latency</div></div>
+      </div>
+    </div>
+    <div id="verdict">No session yet.</div>
+    <div class="row"><button id="copy">Copy log as JSON</button></div>
+    <div>
+      <h3>Event log</h3>
+      <ul id="log"></ul>
+    </div>
+  </aside>
+</main>
+<script>
+"use strict";
+// Everything runs locally: no network, no storage. URL parameters preset the session, e.g.
+// target.html?seed=7&min=3&max=6&flicker=60&shift=40&fade=150&timeout=15&rounds=10&autostart=1
+const DEFAULTS = { min: 3, max: 8, flicker: 50, shift: 30, fade: 150, timeout: 15, rounds: 10, seed: 0 };
+const DUPLICATE_WINDOW_MS = 1000;  // a stray click this soon after a hit counts as a double click
+const $ = (id) => document.getElementById(id);
+const stage = $("stage"), dialog = $("dialog"), allow = $("allow"), deny = $("deny");
+const flickerEl = $("flicker"), shiftEl = $("shift"), ring = $("ring"), ringLabel = $("ring-label");
+
+function mulberry32(seed) {
+  return function () {
+    seed |= 0; seed = (seed + 0x6d2b79f5) | 0;
+    let t = Math.imul(seed ^ (seed >>> 15), 1 | seed);
+    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+  };
+}
+
+const params = new URLSearchParams(location.search);
+const settings = { ...DEFAULTS };
+for (const key of Object.keys(DEFAULTS)) {
+  const v = Number(params.get(key));
+  if (params.has(key) && Number.isFinite(v)) settings[key] = v;
+}
+if (!settings.seed) settings.seed = 1 + Math.floor(Math.random() * 1e6);
+const inputs = { min: "s-min", max: "s-max", flicker: "s-flicker", shift: "s-shift", fade: "s-fade", timeout: "s-timeout", rounds: "s-rounds", seed: "s-seed" };
+for (const [key, id] of Object.entries(inputs)) $(id).value = settings[key];
+
+let s;  // session state
+function newSession() {
+  for (const [key, id] of Object.entries(inputs)) {
+    const v = Number($(id).value);
+    if (Number.isFinite(v)) settings[key] = v;
+  }
+  settings.max = Math.max(settings.max, settings.min);
+  return {
+    state: "stopped", rng: mulberry32(settings.seed), t0: null, timers: [], round: 0,
+    promptShownAt: null, lastHitAt: -Infinity, lastDecoyEndAt: -Infinity, lastPromptGoneAt: -Infinity,
+    flickerOn: false, shiftOn: false,
+    stats: { prompts: 0, hits: 0, misses: 0, falseClicks: 0, duplicates: 0, wrongButton: 0, flickers: 0, shifts: 0 },
+    latencies: [], events: [], done: false,
+  };
+}
+
+function now() { return performance.now(); }
+function rel(t) { return s.t0 === null ? 0 : (t - s.t0) / 1000; }
+
+function log(kind, text, cls = "") {
+  const t = now();
+  s.events.push({ t: +rel(t).toFixed(3), kind, text });
+  const li = document.createElement("li");
+  li.innerHTML = `<span class="t">${rel(t).toFixed(2)}s</span><span class="${cls}"></span>`;
+  li.lastChild.textContent = text;
+  $("log").prepend(li);
+  console.log(`[practice] ${rel(t).toFixed(3)}s ${kind}: ${text}`);
+  render();
+}
+
+function later(ms, fn) { s.timers.push(setTimeout(fn, ms)); }
+function clearTimers() { s.timers.forEach(clearTimeout); s.timers = []; }
+
+// ---- layout: the Allow button's center sits exactly on the ring ----
+function target() {
+  const r = stage.getBoundingClientRect();
+  return { x: Math.round(r.left + r.width / 2), y: Math.round(r.top + r.height / 2) };
+}
+function layout() {
+  const r = stage.getBoundingClientRect(), c = target();
+  const cx = c.x - r.left, cy = c.y - r.top;
+  for (const el of [ring, ringLabel, flickerEl, shiftEl]) { el.style.left = cx + "px"; el.style.top = cy + "px"; }
+  const ax = allow.offsetLeft + allow.offsetWidth / 2, ay = allow.offsetTop + allow.offsetHeight / 2;
+  dialog.style.left = (cx - ax) + "px";
+  dialog.style.top = (cy - ay) + "px";
+}
+
+// ---- session flow ----
+function scheduleRound() {
+  if (settings.rounds > 0 && s.round >= settings.rounds) return finish();
+  s.state = "waiting";
+  const delay = 1000 * (settings.min + (settings.max - settings.min) * s.rng());
+  // Decoys land inside the waiting window and end before the prompt appears.
+  if (s.rng() * 100 < settings.flicker) {
+    const at = delay * (0.15 + 0.5 * s.rng()), dur = 80 + 270 * s.rng();  // always < 450 ms persistence
+    later(at, () => decoy(flickerEl, "flickerOn", "flickers", dur, `flicker decoy (${Math.round(dur)} ms): must NOT be clicked`));
+  }
+  if (s.rng() * 100 < settings.shift) {
+    const at = delay * (0.2 + 0.4 * s.rng()), dur = Math.min(2500, delay * 0.25);
+    later(at, () => decoy(shiftEl, "shiftOn", "shifts", dur, `subtle change (${(dur / 1000).toFixed(1)} s, below threshold): must NOT be clicked`));
+  }
+  later(delay, showPrompt);
+  render();
+}
+
+function decoy(el, flag, counter, dur, text) {
+  if (s.state !== "waiting") return;
+  s.stats[counter]++; s[flag] = true; el.classList.add("on");
+  log("decoy", text, "decoy-ev");
+  later(dur, () => { s[flag] = false; el.classList.remove("on"); s.lastDecoyEndAt = now(); });
+}
+
+function showPrompt() {
+  s.round++; s.stats.prompts++; s.state = "prompt"; s.promptShownAt = now();
+  $("req").textContent = "#" + s.round;
+  dialog.style.transitionDuration = settings.fade + "ms";
+  dialog.classList.add("show");
+  stage.classList.add("prompting");
+  log("prompt", `prompt #${s.round} shown (fade-in ${settings.fade} ms)`);
+  const round = s.round;
+  later(settings.timeout * 1000, () => {
+    if (s.state === "prompt" && s.round === round) {
+      s.stats.misses++; hidePrompt();
+      log("miss", `prompt #${round} timed out after ${settings.timeout} s: missed`, "bad");
+      scheduleRound();
+    }
+  });
+}
+
+function hidePrompt() {
+  dialog.style.transitionDuration = "80ms";
+  dialog.classList.remove("show");
+  stage.classList.remove("prompting");
+  if (s) { s.promptShownAt = null; s.lastPromptGoneAt = now(); }
+}
+
+function finish() {
+  clearTimers(); s.state = "done"; s.done = true;
+  log("done", `session finished: ${verdict().text}`, verdict().pass ? "hit" : "bad");
+}
+
+function toggle() {
+  if (s.state === "done") { reset(); }
+  if (s.state === "stopped") {
+    if (s.t0 === null) s.t0 = now();
+    log("start", `started (seed ${settings.seed}, delay ${settings.min}-${settings.max} s)`);
+    scheduleRound();
+  } else {
+    if (s.state === "prompt") { s.stats.prompts--; s.round--; }  // an abandoned prompt is void
+    clearTimers(); hidePrompt(); s.state = "stopped";
+    for (const el of [flickerEl, shiftEl]) el.classList.remove("on");
+    s.flickerOn = s.shiftOn = false;
+    log("pause", "paused (the current round was abandoned)");
+  }
+}
+
+function reset() {
+  if (s) clearTimers();
+  hidePrompt();
+  for (const el of [flickerEl, shiftEl]) el.classList.remove("on");
+  $("log").innerHTML = "";
+  s = newSession();
+  render();
+}
+
+// ---- click classification: only clicks inside the stage count ----
+stage.addEventListener("click", (e) => {
+  if (s.state === "stopped" || s.state === "done") return;
+  const t = now();
+  if (s.state === "prompt" && e.target.closest("#allow")) {
+    const latency = t - s.promptShownAt;
+    s.stats.hits++; s.latencies.push(latency); s.lastHitAt = t;
+    hidePrompt();
+    log("hit", `Allow clicked on prompt #${s.round}, ${Math.round(latency)} ms after it appeared`, "hit");
+    scheduleRound();
+    return;
+  }
+  let what;
+  if (s.state === "prompt" && e.target.closest("#deny")) { s.stats.wrongButton++; what = "Deny clicked (wrong button)"; }
+  else if (s.state === "prompt") { s.stats.falseClicks++; what = "click on the prompt but not on a button"; }
+  else if (t - s.lastHitAt < DUPLICATE_WINDOW_MS) { s.stats.duplicates++; what = `double click ${Math.round(t - s.lastHitAt)} ms after a hit`; }
+  else if (s.flickerOn) { s.stats.falseClicks++; what = "clicked a flicker decoy"; }
+  else if (s.shiftOn) { s.stats.falseClicks++; what = "clicked a subtle-change decoy"; }
+  else {
+    s.stats.falseClicks++;
+    // The most recent thing that vanished from under the cursor is the likely trigger: a
+    // baseline captured while it was showing makes its disappearance look like a change.
+    const decoyAgo = t - s.lastDecoyEndAt, promptAgo = t - s.lastPromptGoneAt;
+    const cause = decoyAgo < promptAgo ? `a decoy vanished ${Math.round(decoyAgo)} ms earlier`
+      : `a prompt vanished ${Math.round(promptAgo)} ms earlier`;
+    what = `click on empty background (${cause})`;
+  }
+  log("false", `FALSE CLICK: ${what} at (${e.clientX}, ${e.clientY})`, "bad");
+}, true);
+
+// ---- results ----
+function median(xs) {
+  if (!xs.length) return null;
+  const a = [...xs].sort((p, q) => p - q), m = a.length >> 1;
+  return a.length % 2 ? a[m] : (a[m - 1] + a[m]) / 2;
+}
+function verdict() {
+  const st = s.stats, bad = st.falseClicks + st.duplicates + st.wrongButton;
+  if (st.prompts === 0) return { pass: null, text: "No prompts yet." };
+  const pass = bad === 0 && st.misses === 0 && st.hits === st.prompts;
+  const text = pass
+    ? `PASS: ${st.hits}/${st.prompts} prompts clicked once, ${st.flickers + st.shifts} decoys ignored.`
+    : `FAIL: ${st.hits}/${st.prompts} clicked, ${st.misses} missed, ${bad} unwanted click(s).`;
+  return { pass, text };
+}
+function render() {
+  const st = s.stats, set = (id, v) => ($(id).querySelector(".v").textContent = v);
+  set("st-prompts", st.prompts); set("st-hits", st.hits); set("st-misses", st.misses);
+  set("st-false", st.falseClicks + st.duplicates + st.wrongButton); set("st-decoys", st.flickers + st.shifts);
+  const med = median(s.latencies);
+  set("st-latency", med === null ? "-" : Math.round(med) + " ms");
+  $("st-misses").className = "stat" + (st.misses ? " bad" : "");
+  $("st-false").className = "stat" + (st.falseClicks + st.duplicates + st.wrongButton ? " bad" : "");
+  const v = verdict();
+  $("verdict").textContent = v.text;
+  $("verdict").className = v.pass === null ? "" : v.pass ? "pass" : "fail";
+  $("toggle").textContent = s.state === "stopped" ? "Start (Space)" : s.state === "done" ? "New session (Space)" : "Pause (Space)";
+  $("status").innerHTML = {
+    stopped: "Idle. Park the cursor in the ring, then press <b>Space</b>.",
+    waiting: `Running: waiting for prompt <b>#${s.round + 1}</b>${settings.rounds ? ` of ${settings.rounds}` : ""}.`,
+    prompt: `Prompt <b>#${s.round}</b> is showing.`,
+    done: "Session finished. Press <b>Space</b> for a new one.",
+  }[s.state];
+}
+
+function snapshot() {
+  return {
+    state: s.state, done: s.done, round: s.round, seed: settings.seed, settings: { ...settings },
+    stats: { ...s.stats }, latencies_ms: s.latencies.map(Math.round), verdict: verdict(), events: s.events.slice(),
+  };
+}
+
+// ---- controls (buttons never take focus, so Space never activates them) ----
+for (const b of document.querySelectorAll("button")) b.addEventListener("mousedown", (e) => e.preventDefault());
+$("toggle").addEventListener("click", toggle);
+$("reset").addEventListener("click", reset);
+$("copy").addEventListener("click", () => {
+  const json = JSON.stringify(snapshot(), null, 2);
+  const fallback = () => {  // file:// pages in some browsers have no async clipboard
+    const ta = document.createElement("textarea");
+    ta.value = json; document.body.append(ta); ta.select(); document.execCommand("copy"); ta.remove();
+  };
+  if (navigator.clipboard) navigator.clipboard.writeText(json).catch(fallback); else fallback();
+});
+document.addEventListener("keydown", (e) => {
+  if (e.target instanceof HTMLInputElement) return;
+  if (e.code === "Space") { e.preventDefault(); toggle(); }
+  else if (e.key === "r" || e.key === "R") { e.preventDefault(); reset(); }
+});
+window.addEventListener("resize", layout);
+if (document.fonts) document.fonts.ready.then(layout);
+
+// Read-only hooks for automated runs (practice/headless_run.py).
+window.practice = { target, snapshot };
+
+s = newSession();
+layout();
+render();
+if (params.get("autostart") === "1") toggle();
+</script>
+</body>
+</html>

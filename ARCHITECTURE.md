@@ -27,6 +27,7 @@ The application is structured as a single-process local daemon and CLI utility s
 - **Surface Sampling:** Captures a `(2r + 1) × (2r + 1)` bounding box centered strictly on `(x, y)`, clipped to the monitor containing the cursor, and computes an averaged RGB tuple to minimize noise from micro-animations or subpixel anti-aliasing.
 - **Event Dispatch:** Dispatches synthetic single primary left-click events at the current pointer position `(x, y)`. The adapter never moves the pointer.
 - **Mock Adapter:** `MockAdapter` implements the same interface with scripted cursor positions and colors, and records clicks instead of dispatching them.
+- **Browser Adapter (development only):** `practice/headless_run.py` implements the interface over a headless Chromium page (`practice/target.html`), so the unmodified runner and watcher can be exercised against real rendered pixels, animations, and clicks. It lives outside the package and is never shipped.
 
 #### 1.3 Watcher State Machine
 
